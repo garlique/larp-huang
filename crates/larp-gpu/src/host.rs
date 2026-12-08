@@ -17120,7 +17120,54 @@ impl Host {
             })
             .collect();
         let own = (desc.Width as u32, desc.Height);
-        let (width, height) = crate::output_mode::for_planes(own, over.iter().map(|p| (p.2, p.3)));
+        let (mut width, mut height) = crate::output_mode::for_planes(own, over.iter().map(|p| (p.2, p.3)));
+        // The chain is the window's client area, read again every frame, in
+        // whichever direction it differs from the picture. A 3840x2160 picture
+        // in a 5120x1440 borderless window cannot be shown at its own size, and
+        // shrinking the chain to fit it never helped either, the picture is
+        // fitted to the chain here and the chain is the window. The client is exactly what
+        // changes between a windowed start, where the taskbar and the frame take
+        // their share, and a screen covered edge to edge, and a chain left at the
+        // picture's size while the window grew is stretched into it by DXGI: the
+        // right shape, made from too few pixels, which is what a soft borderless
+        // screen is. `aspect_viewport` keeps the shape inside a chain that is too
+        // small; it cannot give back pixels the chain never held.
+        let client = shown_client_size();
+        if client.is_some() {
+            static CL: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<(u32, u32, u32, u32)>>> =
+                std::sync::OnceLock::new();
+            let bank = CL.get_or_init(Default::default);
+            let mut seen = bank.lock().unwrap_or_else(|e| e.into_inner());
+            let c = client.unwrap_or([0, 0]);
+            if seen.insert((own.0, own.1, c[0], c[1])) && seen.len() <= 12 {
+                let n = seen.len();
+                drop(seen);
+                tracing::info!(
+                    plane = format_args!("{}x{}", own.0, own.1),
+                    client = format_args!("{}x{}", c[0], c[1]),
+                    chain = format_args!("{}x{}", width, height),
+                    planes_over = over.len(),
+                    "present: the sizes this frame ({n} seen)"
+                );
+            }
+        }
+        if let Some([cw, ch]) = client {
+            if (cw, ch) != (width, height) {
+                static SAID: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<(u32, u32, u32, u32)>>> =
+                    std::sync::OnceLock::new();
+                let bank = SAID.get_or_init(Default::default);
+                let mut seen = bank.lock().unwrap_or_else(|e| e.into_inner());
+                if seen.insert((own.0, own.1, cw, ch)) && seen.len() <= 12 {
+                    tracing::info!(
+                        plane = format_args!("{}x{}", own.0, own.1),
+                        client = format_args!("{cw}x{ch}"),
+                        "present: the chain takes the window's client area"
+                    );
+                }
+                width = cw;
+                height = ch;
+            }
+        }
         if larp_core::NATIVE_OUTPUT.get() == Some(&own) {
             static FIRST: std::sync::Once = std::sync::Once::new();
             FIRST.call_once(|| println!("resolution     title presented a {}x{} primary plane", own.0, own.1));
@@ -17555,13 +17602,35 @@ static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize
 
 /// Client-area dimensions (`[width, height]`) of the window the swap chain presents into.
 pub(crate) fn shown_client_size() -> Option<[u32; 2]> {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetThreadDpiAwarenessContext(context: isize) -> isize;
+    }
+    /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
+    const PER_MONITOR: isize = -4;
     let hwnd = HWND(SHOWN_IN.load(Ordering::Acquire) as *mut _);
     if hwnd.0.is_null() {
         return None;
     }
     let mut rc = RECT::default();
-    // SAFETY: plain client-rect query on the presentation window.
-    if unsafe { GetClientRect(hwnd, &mut rc) }.is_err() {
+    // Asked as a thread that knows the monitor's own pixels, the same way
+    // [`shown_dpi`] and [`client_size`] ask. A process that declared nothing is
+    // told a rect scaled by the monitor's DPI, and a 7680x2160 panel at 150%
+    // then answers 5120x1440, logical pixels, which is two thirds of the
+    // rectangle the swap chain is made in: a chain sized from it is stretched by
+    // the window manager on the way out, and the picture is soft however
+    // carefully it was fitted.
+    // SAFETY: plain client-rect query on the presentation window, with the
+    // thread's awareness put back afterwards.
+    let read = unsafe {
+        let was = SetThreadDpiAwarenessContext(PER_MONITOR);
+        let read = GetClientRect(hwnd, &mut rc);
+        if was != 0 {
+            SetThreadDpiAwarenessContext(was);
+        }
+        read
+    };
+    if read.is_err() {
         return None;
     }
     let w = (rc.right - rc.left).max(0) as u32;
