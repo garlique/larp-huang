@@ -1,0 +1,309 @@
+#!/usr/bin/env python3
+"""Build a larp-huang release: bump the version, compile it, package it, hash it.
+
+    python tools/release.py 0.42
+    python tools/release.py 0.42 --vendor C:\\path\\to\\Larp\\bin
+    python tools/release.py 0.42 --update-only --tag
+
+What it does, in order.
+
+  1. Sets `[workspace.package] version` to the release (`0.42` becomes `0.42.0`,
+     a `0.42.1` stays as it is; unfinished software lives under a zero major,
+     each release is a step of the minor).
+  2. Builds `cargo build --release -p larp` with `LARP_BUILD` set, so
+     `larp_gpu::host::build_name()` reports the version in the window title and
+     in the log instead of `dev`, and with `--remap-path-prefix` for this working
+     tree, the cargo registry and the home folder, so the binary carries no build
+     machine path. `env!("CARGO_MANIFEST_DIR")` is a literal string and remapping
+     does not reach it, so any leftover absolute path to this tree is overwritten
+     in the finished binary with an equal-length neutral one; it feeds only
+     `larp_core::policy`, the check that no game output is written inside the
+     source tree, which is inert in an installed binary either way. Pass
+     `--no-patch` to fail instead, and build from a path that holds no name to
+     need neither.
+  3. Assembles `Larp/` in the shape of upstream's FULL package. The layer's own
+     files come from this build, `bin\\larp.exe` and `bin\\shader-replace\\`. The
+     vendor binaries, `bin\\D3D12\\`, `bin\\dlss\\`, `bin\\fsr\\` and the VC++ and
+     SDL runtimes, are not in this repository, so they are taken from a working
+     install named by `--vendor` (default: the `LARP_VENDOR` variable). Without
+     them there is no FULL to make and the run stops, unless `--update-only`,
+     which packages `larp.exe` and the replacements alone, the shape of
+     upstream's UPDATE zip, for dropping over an install that has them.
+  4. Writes `BUILD.txt` (and the two line `README.txt`), prints both SHA-256s,
+     and with `--tag` leaves a signed-by-nobody `v<version>` tag on the commit.
+
+Nothing is uploaded or pushed. The zip is not added to git, no binary or archive
+belongs in this tree.
+"""
+
+import argparse
+import datetime
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import sys
+import zipfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+EXCLUDE_PERSONAL = ("vendor", "install", "cache", "logs", "data")
+
+
+def sh(*args, check=True):
+    return subprocess.run(args, cwd=ROOT, capture_output=True, text=True, check=check).stdout.strip()
+
+
+def die(msg):
+    print(f"release: {msg}", file=sys.stderr)
+    raise SystemExit(2)
+
+
+def cargo_version(release):
+    parts = release.split(".")
+    if len(parts) not in (2, 3) or not all(p.isdigit() for p in parts):
+        die(f"version {release!r} is not N.N or N.N.N")
+    if parts[0] != "0":
+        print(f"release: note, {release} is not a 0.x version and this is unfinished software")
+    return release if len(parts) == 3 else release + ".0"
+
+
+def set_version(cargo_ver):
+    path = os.path.join(ROOT, "Cargo.toml")
+    text = open(path, encoding="utf-8").read()
+    new, n = re.subn(r'(?m)^version = "[^"]*"(?=\s*$)', f'version = "{cargo_ver}"', text, count=1)
+    if n != 1:
+        die("no [workspace.package] version line in Cargo.toml")
+    if new != text:
+        open(path, "w", encoding="utf-8", newline="").write(new)
+        sh("cargo", "update", "-w", "--offline", check=False)
+    print(f"release: Cargo.toml at {cargo_ver}")
+
+
+def remap_flags():
+    home = os.path.expanduser("~")
+    registry = os.path.join(home, ".cargo", "registry", "src")
+    return [
+        f"--remap-path-prefix={ROOT}=/larp-huang",
+        f"--remap-path-prefix={os.path.dirname(registry)}=/cargo",
+        f"--remap-path-prefix={registry}=/cargo/registry/src",
+        f"--remap-path-prefix={home}=/build/home",
+    ]
+
+
+def personal_bytes():
+    """The absolute paths that must not survive into a shipped binary."""
+    return [p.encode() for p in (ROOT, os.path.expanduser("~")) if p]
+
+
+def scrub(exe):
+    """Overwrite any baked absolute path of this machine with a neutral one, same length."""
+    data = open(exe, "rb").read()
+    token = b"C:\\larp-huang\\release\\build\\"
+    hits = 0
+    out = bytearray(data)
+    for needle in personal_bytes():
+        for m in re.finditer(re.escape(needle), out, re.IGNORECASE):
+            s, e = m.start(), m.end()
+            fill = (token + b"-" * (e - s))[: e - s]
+            out[s:e] = fill
+            hits += 1
+    if hits:
+        open(exe, "wb").write(bytes(out))
+    return hits
+
+
+def leaked(exe):
+    data = open(exe, "rb").read()
+    return sum(len(re.findall(re.escape(n), data, re.IGNORECASE)) for n in personal_bytes())
+
+
+def build(release):
+    env = dict(os.environ, LARP_BUILD=release, RUSTFLAGS=" ".join(remap_flags()))
+    print(f"release: building with LARP_BUILD={release} and {len(env['RUSTFLAGS'].split())} remaps")
+    r = subprocess.run(["cargo", "build", "--release", "-p", "larp", "--offline"], cwd=ROOT, env=env)
+    if r.returncode:
+        die("cargo build failed")
+    return os.path.join(ROOT, "target", "release", "larp.exe")
+
+
+def replaces_personal(exe, no_patch=False):
+    n = leaked(exe)
+    if not n:
+        return 0
+    if no_patch:
+        die(f"{n} build machine path(s) baked in the binary and --no-patch was given; "
+            "build from a folder whose path holds no name")
+    patched = scrub(exe)
+    left = leaked(exe)
+    if left:
+        die(f"{left} path(s) survived the overwrite")
+    print(f"release: neutralised {patched} baked path(s) in larp.exe")
+    return patched
+
+
+def sha256(path):
+    return hashlib.sha256(open(path, "rb").read()).hexdigest().upper()
+
+
+def since_base():
+    for remote in ("upstream/main", "origin/main"):
+        try:
+            base = sh("git", "merge-base", "HEAD", remote)
+        except subprocess.CalledProcessError:
+            continue
+        log = sh("git", "log", "--format=%h %s", "--no-merges", f"{base}..HEAD", "--reverse").splitlines()
+        if log:
+            return sh("git", "rev-parse", "--short", base), log, remote
+    die("no upstream/main or origin/main to count commits from; fetch first")
+
+
+# The launchers and the vendor binaries are not in this repository, upstream
+# ships them in its packages and a `series-x.cmd` without `bin\launch.ps1` beside
+# `larp.exe` does nothing at all, so a working install supplies both.
+VENDOR_DIRS = ("D3D12", "dlss", "fsr")
+VENDOR_FILES = ("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll")
+BIN_SCRIPTS = ("configure.ps1", "launch.ps1", "update-from-old-folder.ps1")
+INSTALL_BIN = VENDOR_FILES + BIN_SCRIPTS + ("SDL3.dll", "shader-names.tsv")
+INSTALL_TOP = ("configure.cmd", "series-s.cmd", "series-x.cmd", "controls.example.ini",
+               "options.ini", "LICENSE.txt", "update-from-old-folder.cmd",
+               "2b-Optional-Defender-Exclusion-RunAsAdmin.bat")
+
+
+def vendor_root(args):
+    v = args.vendor or os.environ.get("LARP_VENDOR") or os.environ.get("LARP_INSTALL")
+    if not v:
+        return None
+    bin_ = v if os.path.basename(v).lower() == "bin" else os.path.join(v, "bin")
+    return bin_ if all(os.path.isdir(os.path.join(bin_, d)) for d in VENDOR_DIRS) else None
+
+
+def pack(args, release, exe, build_txt, readme_txt):
+    out = os.path.abspath(os.path.join(ROOT, "..", f"larp-v{release}-windows-{'UPDATE' if args.update_only else 'FULL'}.zip"))
+    bin_ = vendor_root(args)
+    if not args.update_only and not bin_:
+        die("no working install named by --vendor (or LARP_VENDOR) with D3D12, dlss and fsr; "
+            "pass one, or pass --update-only to ship the layer alone")
+    shader = os.path.join(ROOT, "target", "shader-replace")
+    if not os.path.isdir(shader):
+        die("target/shader-replace is missing; cargo build makes it")
+    n = 0
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+        def add(path, arc):
+            nonlocal n
+            z.write(path, arc)
+            n += 1
+        z.writestr("Larp/BUILD.txt", build_txt.encode())
+        z.writestr("Larp/README.txt", readme_txt.encode())
+        n += 2
+        if bin_:
+            root = os.path.normpath(os.path.join(bin_, ".."))
+            gone = [f for f in INSTALL_TOP if not os.path.isfile(os.path.join(root, f))]
+            gone += [f for f in BIN_SCRIPTS if not os.path.isfile(os.path.join(bin_, f))]
+            if gone:
+                die(f"the install at {bin_} has no " + ", ".join(gone))
+            for f in INSTALL_TOP:
+                add(os.path.join(root, f), "Larp/" + f)
+        add(exe, "Larp/bin/larp.exe")
+        for f in sorted(os.listdir(shader)):
+            p = os.path.join(shader, f)
+            if os.path.isfile(p):
+                add(p, "Larp/bin/shader-replace/" + f)
+        if bin_:
+            for d in VENDOR_DIRS:
+                for f in sorted(os.listdir(os.path.join(bin_, d))):
+                    p = os.path.join(bin_, d, f)
+                    if os.path.isfile(p):
+                        add(p, f"Larp/bin/{d}/{f}")
+            for f in INSTALL_BIN:
+                p = os.path.join(bin_, f)
+                if os.path.isfile(p):
+                    add(p, "Larp/bin/" + f)
+    return out, n
+
+
+def cache_impact():
+    """How many replacement programs this build differs from the base on."""
+    try:
+        files = sh("git", "diff", "--name-only", "upstream/main..HEAD", "--", "shaders/replace").split()
+    except subprocess.CalledProcessError:
+        return "FULL (no upstream reference to compare)"
+    n = len([f for f in files if f.endswith(".hlsl")])
+    if not n:
+        return "NONE (no replacement source changed)"
+    return f"FULL for {n} replacement program(s), NONE for the rest"
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("release", help="version to publish, e.g. 0.42")
+    ap.add_argument("--vendor", help="folder of a working Larp install to take the vendor binaries from")
+    ap.add_argument("--update-only", action="store_true", help="layer only, no vendor binaries")
+    ap.add_argument("--no-patch", action="store_true", help="fail on a baked machine path instead of overwriting it")
+    ap.add_argument("--tag", action="store_true", help="tag the commit v<release> afterwards")
+    args = ap.parse_args()
+
+    release = args.release.lstrip("vV")
+    cargo_ver = cargo_version(release)
+    set_version(cargo_ver)
+    exe = build(release)
+    replaces_personal(exe, args.no_patch)
+    base, log, remote = since_base()
+    fork = sh("git", "remote", "get-url", "origin", check=False) or "this fork"
+    built = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    title = "Grandpa Huang's secret sauce."
+
+    kind = "UPDATE" if args.update_only else "FULL"
+    lines = [
+        f"larp-huang v{release} - Windows NVIDIA ({kind})",
+        "",
+        f"Fork: {fork}",
+        f"Built from: {sh('git', 'rev-parse', '--short', 'HEAD')} on "
+        f"{sh('git', 'rev-parse', '--abbrev-ref', 'HEAD')}, base {remote} at {base}",
+        f"Built UTC: {built}",
+        f"larp.exe SHA-256: {sha256(exe)}",
+        f"Window title shows: LarpCity {release}",
+        "Build note: compiled with --remap-path-prefix, no build machine path in the binary.",
+        f"Shader Cache Impact: {cache_impact()}",
+        "",
+        "Commits since the base",
+    ]
+    lines += [f"  {l}" for l in log]
+    lines += [
+        "",
+        "Install" if not args.update_only else "Install over an existing one",
+        "  Extract, run configure.cmd once and point it at the game folder, then",
+        "  series-x.cmd (16 GB and up of VRAM) or series-s.cmd. Once per machine, as",
+        "  Administrator from Larp\\bin: .\\larp.exe nv-profile --mb 2048. Wait for the",
+        "  compilation bar to reach 100% before touching input. No game files.",
+        "",
+    ]
+    lines += [
+        "Third party binaries",
+        "  bin\\dlss\\ and bin\\fsr\\ are NVIDIA and AMD upscaler and frame generation",
+        "  runtimes, bin\\D3D12\\ is Microsoft's D3D12 Agility SDK, the msvcp140 and",
+        "  vcruntime140 DLLs are the Visual C++ runtime and SDL3.dll is SDL. All are",
+        "  unmodified vendor files under their own licences; the layer itself is",
+        "  GPL-3.0-or-later, LICENSE.txt.",
+    ] if not args.update_only else [
+        "Not included, and deliberately",
+        "  No NVIDIA NGX, AMD FidelityFX, D3D12 Agility SDK, VC++ runtime or SDL3.",
+        "  This replaces bin\\larp.exe and bin\\shader-replace\\ of an install that",
+        "  already has them. The layer itself is GPL-3.0-or-later, LICENSE.txt.",
+    ]
+    build_txt = "\n".join(lines) + "\n"
+    readme_txt = f"{title}\n\nLarp\\configure.cmd once, then series-x.cmd or series-s.cmd. No game files in\nhere, bring your own. GPL-3.0-or-later, see LICENSE.txt.\n"
+
+    out, entries = pack(args, release, exe, build_txt, readme_txt)
+    print(f"\nrelease: {out}")
+    print(f"  {round(os.path.getsize(out) / 1048576, 1)} MB, {entries} entries")
+    print(f"  zip SHA-256      {sha256(out)}")
+    print(f"  larp.exe SHA-256 {sha256(exe)}")
+    if args.tag:
+        sh("git", "tag", f"-a", f"v{release}", "-m", f"v{release}", check=False)
+        print(f"release: tagged v{release}; push it with git push origin v{release}")
+    print("release: nothing was pushed and the zip is not in git, keep it that way")
+
+
+if __name__ == "__main__":
+    main()
