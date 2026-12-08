@@ -164,7 +164,7 @@ def since_base():
 VENDOR_DIRS = ("D3D12", "dlss", "fsr")
 VENDOR_FILES = ("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll")
 BIN_SCRIPTS = ("configure.ps1", "launch.ps1", "update-from-old-folder.ps1")
-INSTALL_BIN = VENDOR_FILES + BIN_SCRIPTS + ("SDL3.dll", "shader-names.tsv")
+INSTALL_BIN = VENDOR_FILES + BIN_SCRIPTS
 INSTALL_TOP = ("configure.cmd", "series-s.cmd", "series-x.cmd", "controls.example.ini",
                "options.ini", "LICENSE.txt", "update-from-old-folder.cmd",
                "2b-Optional-Defender-Exclusion-RunAsAdmin.bat")
@@ -216,9 +216,12 @@ def pack(args, release, exe, build_txt, readme_txt):
                     if os.path.isfile(p):
                         add(p, f"Larp/bin/{d}/{f}")
             for f in INSTALL_BIN:
-                p = os.path.join(bin_, f)
-                if os.path.isfile(p):
-                    add(p, "Larp/bin/" + f)
+                add(os.path.join(bin_, f), "Larp/bin/" + f)
+            for f in args.extra:
+                p = f if os.path.isfile(f) else os.path.join(bin_, os.path.basename(f))
+                if not os.path.isfile(p):
+                    die(f"--extra {f}: nothing to include")
+                add(p, "Larp/bin/" + os.path.basename(p))
     return out, n
 
 
@@ -241,6 +244,10 @@ def main():
     ap.add_argument("--update-only", action="store_true", help="layer only, no vendor binaries")
     ap.add_argument("--no-patch", action="store_true", help="fail on a baked machine path instead of overwriting it")
     ap.add_argument("--tag", action="store_true", help="tag the commit v<release> afterwards")
+    ap.add_argument("--extra", action="append", default=[], metavar="FILE",
+                    help="an optional bin file to include beyond upstream's set, e.g. "
+"%(prog)s --extra SDL3.dll; a name or a path, "
+"%(prog)s once per file")
     args = ap.parse_args()
 
     release = args.release.lstrip("vV")
