@@ -339,6 +339,104 @@ pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
     aspect_viewport_for(buf, win)
 }
 
+/// What a plane is being shown as, said once per distinct shape: the chain, the
+/// window's client area, the plane's own size and the viewport drawn with, if
+/// any. Without this a soft screen is argued about instead of read.
+fn show_shape(chain: [u32; 2], client: Option<[u32; 2]>, plane: [u32; 2], blend: bool, vp: Option<&D3D12_VIEWPORT>) {
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<(u32, u32, u32, u32, u32, u32, bool)>>> =
+        std::sync::OnceLock::new();
+    let key = (chain[0], chain[1], client.map_or(0, |c| c[0]), client.map_or(0, |c| c[1]), plane[0], plane[1], blend);
+    let bank = SEEN.get_or_init(Default::default);
+    let mut seen = bank.lock().unwrap_or_else(|e| e.into_inner());
+    if !seen.insert(key) || seen.len() > 20 {
+        return;
+    }
+    let n = seen.len();
+    drop(seen);
+    let size = |v: Option<[u32; 2]>| v.map_or("not read".to_owned(), |c| format!("{}x{}", c[0], c[1]));
+    match vp {
+        Some(v) => tracing::info!(
+            chain = format_args!("{}x{}", chain[0], chain[1]),
+            client = %size(client),
+            plane = format_args!("{}x{}", plane[0], plane[1]),
+            blend,
+            viewport = format_args!("{}x{} at {},{}", v.Width as u32, v.Height as u32, v.TopLeftX as u32, v.TopLeftY as u32),
+            "present: a plane drawn through a viewport ({n} shapes seen)"
+        ),
+        None => tracing::info!(
+            chain = format_args!("{}x{}", chain[0], chain[1]),
+            client = %size(client),
+            plane = format_args!("{}x{}", plane[0], plane[1]),
+            blend,
+            "present: a plane drawn across the whole chain ({n} shapes seen)"
+        ),
+    }
+}
+
+/// The viewport that fits a `plane`-sized picture into a `chain`-sized target,
+/// scaled as much as the chain allows and centred, so one pixel for one pixel
+/// when the chain is wider in the picture's own proportion and never a picture
+/// left small in the middle of a window that could have held it. `None` when the
+/// two are the same size, where the whole chain is the picture.
+pub(crate) fn fitted(chain: [u32; 2], plane: [u32; 2]) -> Option<D3D12_VIEWPORT> {
+    if chain[0] == 0 || chain[1] == 0 || plane[0] == 0 || plane[1] == 0 || chain == plane {
+        return None;
+    }
+    let scale = (f64::from(chain[0]) / f64::from(plane[0])).min(f64::from(chain[1]) / f64::from(plane[1]));
+    let (w, h) = (
+        (f64::from(plane[0]) * scale).round() as u32,
+        (f64::from(plane[1]) * scale).round() as u32,
+    );
+    Some(D3D12_VIEWPORT {
+        TopLeftX: ((chain[0] - w) / 2) as f32,
+        TopLeftY: ((chain[1] - h) / 2) as f32,
+        Width: w as f32,
+        Height: h as f32,
+        MinDepth: 0.0,
+        MaxDepth: 1.0,
+    })
+}
+
+#[cfg(test)]
+mod fitted_tests {
+    use super::fitted;
+
+    /// A 3840x2160 picture in a window across an 8:1 screen: its own size,
+    /// centred, nothing rescaled, bars at the sides.
+    #[test]
+    fn an_8_1_chain_shows_a_16_9_picture_at_its_own_size_and_centres_it() {
+        let vp = fitted([7680, 2160], [3840, 2160]).expect("a fit");
+        assert_eq!((vp.TopLeftX as u32, vp.TopLeftY as u32), (1920, 0));
+        assert_eq!((vp.Width as u32, vp.Height as u32), (3840, 2160));
+    }
+
+    /// A 21:9 chain, where the picture grows to the height and still has bars.
+    #[test]
+    fn a_21_9_chain_scales_to_the_height_and_keeps_the_bars_at_the_sides() {
+        let vp = fitted([3440, 1440], [2560, 1080]).expect("a fit");
+        assert_eq!((vp.Height as u32, vp.TopLeftY as u32), (1440, 0));
+        assert!((vp.Width as u32) > 2560 && (vp.Width as u32) < 3440);
+    }
+
+    /// A 32:9 chain holding a 16:9 picture is where the letterboxing lives: the
+    /// picture to the chain's height, centred, black at both sides.
+    #[test]
+    fn a_wider_than_tall_chain_pillarboxes_a_tall_picture() {
+        let vp = fitted([5120, 1440], [3840, 2160]).expect("a fit");
+        assert_eq!((vp.Width as u32, vp.Height as u32), (2560, 1440));
+        assert_eq!((vp.TopLeftX as u32, vp.TopLeftY as u32), (1280, 0));
+    }
+
+    /// A chain of the picture's own size needs no viewport, and an unreadable
+    /// one is left alone.
+    #[test]
+    fn an_exact_chain_and_an_unreadable_one_are_no_viewport_at_all() {
+        assert_eq!(fitted([3840, 2160], [3840, 2160]), None);
+        assert_eq!(fitted([0, 0], [3840, 2160]), None);
+        assert_eq!(fitted([1920, 1080], [1920, 1080]), None);
+    }
+}
+
 pub(crate) fn record(
     host: &crate::host::Host,
     list: &ID3D12GraphicsCommandList,
@@ -384,7 +482,23 @@ pub(crate) fn record(
         };
         let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
-        let window_viewport = aspect_viewport(size);
+        // The chain bigger than the plane it shows, which is a chain the size of
+        // the window: the plane scaled to fit and centred, aspect kept, and the
+        // black the clear below leaves at the sides. `aspect_viewport` is the
+        // compensation for a chain too small for its window and must not stack on
+        // top of this, or the plane is shrunk twice.
+        let source = {
+            let d = plane.GetDesc();
+            [d.Width as u32, d.Height]
+        };
+        let client = crate::host::shown_client_size();
+        // A chain of a different shape than the plane it shows, in whichever
+        // direction: fit the plane inside the chain, aspect kept, centred, and
+        // the clear below leaves the bars black. `aspect_viewport` is only for a
+        // chain that is the plane's own size and a window of another shape.
+        let window_viewport = if size != source { fitted(size, source) } else { None }
+            .or_else(|| aspect_viewport(size));
+        show_shape(size, client, source, blend, window_viewport.as_ref());
         let mut vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
             TopLeftX: 0.0,
             TopLeftY: 0.0,
