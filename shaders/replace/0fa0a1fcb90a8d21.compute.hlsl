@@ -123,14 +123,20 @@ uint rt_triangle(uint copy, uint geometry, uint primitive)
     return copy + 4u * (geometries + 2u) + 36u * (first.x + primitive);
 }
 // Adds the active lanes where `lanes` holds to counter `i`, once a wave.
+// The counters are for the diagnostics report only (crates/larp-gpu/src/rt.rs reads
+// them there). In a plain build they are pure cost: a wave pays an atomic add per
+// counter, all of them to one cache line of one buffer, for numbers no one prints.
+// `apps/larp/build.rs` defines LARP_RT_COUNTS in a diagnostics build, and only there.
 void rt_count(uint i, bool lanes)
 {
+#if defined(LARP_RT_COUNTS)
     uint n = WaveActiveCountBits(lanes);
     if (WaveIsFirstLane() && n != 0u)
     {
         uint was;
         rt_counts.InterlockedAdd(RT_COUNTS_AT + 4u * i, n, was);
     }
+#endif
 }
 cbuffer _63_65 : register(b0, space0)
 {

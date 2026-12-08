@@ -177,6 +177,13 @@ fn compile(
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
     command.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", opt_flag, "-Qstrip_reflect", "-Qstrip_debug"]);
+    // A replacement's per-wave diagnostics counters (`rt_count`, README "Ray
+    // tracing"): compiled in only where the report reads them, because in a
+    // plain build they cost an atomic add per counter per wave to one cache
+    // line of one buffer, and the numbers go nowhere.
+    if std::env::var_os("CARGO_FEATURE_DIAGNOSTICS").is_some() {
+        command.arg("-DLARP_RT_COUNTS");
+    }
     if let Some(size) = heap_size {
         // No -validator-version pin: dxc 1.8 (the current Windows SDK) rejects
         // 1.9, and the DXIL it emits is what every existing replacement uses.
@@ -232,6 +239,7 @@ fn replacements() {
             compiler.display()
         );
     }
+    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_DIAGNOSTICS");
     let mut files = source_files(&sources).unwrap_or_else(|e| {
         panic!(
             "{e}; include `shaders/replace` (also in sparse checkouts); refusing incomplete build"

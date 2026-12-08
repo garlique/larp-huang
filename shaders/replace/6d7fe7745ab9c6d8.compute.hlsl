@@ -166,14 +166,20 @@ uint rt_triangle(uint copy, uint geometry, uint primitive)
     return copy + 4u * (geometries + 2u) + 36u * (first.x + primitive);
 }
 // Adds the active lanes where `lanes` holds to counter `i`, once a wave.
+// The counters are for the diagnostics report only (crates/larp-gpu/src/rt.rs reads
+// them there). In a plain build they are pure cost: a wave pays an atomic add per
+// counter, all of them to one cache line of one buffer, for numbers no one prints.
+// `apps/larp/build.rs` defines LARP_RT_COUNTS in a diagnostics build, and only there.
 void rt_count(uint i, bool lanes)
 {
+#if defined(LARP_RT_COUNTS)
     uint n = WaveActiveCountBits(lanes);
     if (WaveIsFirstLane() && n != 0u)
     {
         uint was;
         rt_counts.InterlockedAdd(RT_COUNTS_AT + 4u * i, n, was);
     }
+#endif
 }
 
 Buffer<float4> heap_buf(uint i) { Buffer<float4> r = ResourceDescriptorHeap[i]; return r; }
@@ -1057,6 +1063,10 @@ void comp_main()
                                                         rq.Abort();
                                                         break;
                                                     }
+                                                    // The walk's record budget for this ray is spent: a later candidate adds
+                                                    // nothing. Commit it as the hit and end the query, instead of walking the
+                                                    // rest of the world behind the ray for no record.
+                                                    bool rq1_full = _12686 >= _832;
                                                     float _14451 = rq.CandidateTriangleRayT();
                                                     uint _14452 = asuint(_14451);
                                                     float _14472 = rq.CandidateTriangleBarycentrics().x;
@@ -1521,6 +1531,12 @@ void comp_main()
                                                     if (_15492)
                                                     {
                                                         rq.CommitNonOpaqueTriangleHit();
+                                                        if (rq1_full)
+                                                        {
+                                                            // Nothing further can be recorded: the hit stands, so stop.
+                                                            rq.Abort();
+                                                            break;
+                                                        }
                                                     }
                                                 }
                                                 if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
@@ -2951,6 +2967,8 @@ void comp_main()
                                                             rq.Abort();
                                                             break;
                                                         }
+                                                        // The record budget is spent: the commit below ends the query (see walk 1).
+                                                        bool rq2_full = _17129 >= _16854;
                                                         float _18883 = rq.CandidateTriangleRayT();
                                                         uint _18884 = asuint(_18883);
                                                         float _18904 = rq.CandidateTriangleBarycentrics().x;
@@ -3579,6 +3597,12 @@ void comp_main()
                                                         if (_20114)
                                                         {
                                                             rq.CommitNonOpaqueTriangleHit();
+                                                            if (rq2_full)
+                                                            {
+                                                                // Nothing further can be recorded: the hit stands, so stop.
+                                                                rq.Abort();
+                                                                break;
+                                                            }
                                                         }
                                                     }
                                                     if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
@@ -3815,6 +3839,8 @@ void comp_main()
                                                                         rq.Abort();
                                                                         break;
                                                                     }
+                                                                    // The record budget is spent: the commit below ends the query (see walk 1).
+                                                                    bool rq5_full = _20348 >= _16854;
                                                                     float _22092 = rq.CandidateTriangleRayT();
                                                                     uint _22093 = asuint(_22092);
                                                                     float _22113 = rq.CandidateTriangleBarycentrics().x;
@@ -4245,6 +4271,12 @@ void comp_main()
                                                                     if (_23130)
                                                                     {
                                                                         rq.CommitNonOpaqueTriangleHit();
+                                                                        if (rq5_full)
+                                                                        {
+                                                                            // Nothing further can be recorded: the hit stands, so stop.
+                                                                            rq.Abort();
+                                                                            break;
+                                                                        }
                                                                     }
                                                                 }
                                                                 if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
@@ -5753,6 +5785,8 @@ void comp_main()
                                                         rq.Abort();
                                                         break;
                                                     }
+                                                    // The record budget is spent: the commit below ends the query (see walk 1).
+                                                    bool rq3_full = _1203 >= _832;
                                                     float _2988 = rq.CandidateTriangleRayT();
                                                     uint _2989 = asuint(_2988);
                                                     float _3009 = rq.CandidateTriangleBarycentrics().x;
@@ -6192,6 +6226,12 @@ void comp_main()
                                                     if (_3893)
                                                     {
                                                         rq.CommitNonOpaqueTriangleHit();
+                                                        if (rq3_full)
+                                                        {
+                                                            // Nothing further can be recorded: the hit stands, so stop.
+                                                            rq.Abort();
+                                                            break;
+                                                        }
                                                     }
                                                 }
                                                 if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
@@ -7611,6 +7651,8 @@ void comp_main()
                                                             rq.Abort();
                                                             break;
                                                         }
+                                                        // The record budget is spent: the commit below ends the query (see walk 1).
+                                                        bool rq4_full = _5538 >= _5265;
                                                         float _7292 = rq.CandidateTriangleRayT();
                                                         uint _7293 = asuint(_7292);
                                                         float _7313 = rq.CandidateTriangleBarycentrics().x;
@@ -8172,6 +8214,12 @@ void comp_main()
                                                         if (_8350)
                                                         {
                                                             rq.CommitNonOpaqueTriangleHit();
+                                                            if (rq4_full)
+                                                            {
+                                                                // Nothing further can be recorded: the hit stands, so stop.
+                                                                rq.Abort();
+                                                                break;
+                                                            }
                                                         }
                                                     }
                                                     if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
@@ -8406,6 +8454,8 @@ void comp_main()
                                                                         rq.Abort();
                                                                         break;
                                                                     }
+                                                                    // The record budget is spent: the commit below ends the query (see walk 1).
+                                                                    bool rq6_full = _8585 >= _5265;
                                                                     float _10327 = rq.CandidateTriangleRayT();
                                                                     uint _10328 = asuint(_10327);
                                                                     float _10348 = rq.CandidateTriangleBarycentrics().x;
@@ -8827,6 +8877,12 @@ void comp_main()
                                                                     if (_11210)
                                                                     {
                                                                         rq.CommitNonOpaqueTriangleHit();
+                                                                        if (rq6_full)
+                                                                        {
+                                                                            // Nothing further can be recorded: the hit stands, so stop.
+                                                                            rq.Abort();
+                                                                            break;
+                                                                        }
                                                                     }
                                                                 }
                                                                 if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
