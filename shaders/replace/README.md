@@ -208,6 +208,34 @@ RayQuery<RAY_FLAG_NONE> q; q.TraceRayInline(scene, flags, mask, ray); ...
   its code), ends the query with `Abort()` there, and gives the code after it the count and the cap flag the
   walk leaves. Each file's header has its sites' caps and the console addresses of their compares.
 
+Three rules a walk has to keep, each one paid for in a measured frame.
+
+- A candidate loop ends when the ray's record budget is spent. On the console the
+  walk stops adding hits and shortens the ray; a `RayQuery` has no such lever, so
+  a loop that only commits keeps enumerating candidates to the ray's `tmax`, each
+  one running the material record chase and the alpha test for a record that can
+  no longer be written. Commit the candidate, then `Abort()` and break, once the
+  site's own record counter has passed its limit. `6d7fe7745ab9c6d8` does this at
+  all six of its walks and the cost was 33 ms a frame with a windshield across the
+  screen before it.
+- The candidate body samples through the console's waterfall over the wave's
+  textures. The console's listing runs the alpha test inside a loop over the
+  distinct textures of the wave, so the descriptor is uniform in each pass. One
+  instruction that takes a lane-chosen `ResourceDescriptorHeap` slot instead puts
+  up to 32 descriptors in one warp, and the title's ray binning, which is what
+  makes those textures mostly the same, buys nothing.
+- Counters and hit samples are for diagnostics builds only. The translation says
+  so with [`sites::counted`], and a replacement says it with `rt_count` guarded by
+  `LARP_RT_COUNTS`, which `apps/larp/build.rs` defines only when the `diagnostics`
+  feature is on. Unguarded, they are an atomic add per counter per wave into one
+  cache line of one buffer: fourteen counters in `6d7fe7745ab9c6d8` came to over a
+  million atomic adds a frame at full-screen glass, for numbers nothing prints.
+
+Duplicating a descriptor handle or a `view_shifts` read across the body of a
+walk is not one of the costs, by the way: dxc commoned 21 of each down to the two
+it reads from, and the DXIL comes out identical either way. Count the operations
+in `dxc -Fc` output before restructuring a walk for that reason.
+
 ### The hit triangle's positions
 
 The host keeps, per host bottom level, a copy of its
