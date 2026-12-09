@@ -14004,7 +14004,12 @@ impl Batch {
     /// `flush`'s fast path and every index in `index` rest on this, so it is
     /// asserted in `flush_one` and `flush`, where the two containers are
     /// mutated apart, and tested in `batch_tests`.
-    #[cfg(any(debug_assertions, test))]
+    ///
+    /// Compiled in every profile: `debug_assert!` expands to a `cfg!` test,
+    /// not to conditional compilation, so the call is type-checked in a
+    /// release build whether or not it runs. Gating this on
+    /// `debug_assertions` breaks the release build alone, which no dev-profile
+    /// `cargo test` or `cargo check` will show.
     fn lockstep(&self) -> bool {
         self.refreshes.is_empty() == self.index.is_empty()
             && self.index.values().all(|&at| at < self.refreshes.len())
