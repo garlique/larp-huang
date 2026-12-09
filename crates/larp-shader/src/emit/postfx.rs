@@ -35,14 +35,48 @@ impl Strips {
     }
 }
 
-/// The switches, read once: `LARP_NO_VIGNETTE`, `LARP_NO_SCREEN_OVERLAY`,
-/// `LARP_NO_SCREEN_GRADIENT`, `LARP_NO_DOF`, each on at `1`.
+/// What `LARP_NO_VIGNETTE` asks for. This fork asks by itself: the vignette is
+/// left out unless the player says otherwise, so an unset variable means
+/// [`Vignette::Whole`] and the title's look comes back with `0` or `off`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Vignette {
+    /// Nothing left out: the title's look, as it arrives.
+    Keep,
+    /// The tint's test and the radial edge guard both go.
+    Whole,
+    /// Only the darkening goes; the radial edge colour stays.
+    Tint,
+}
+
+/// The word as read, with the fork's default: unset asks for [`Vignette::Whole`].
+fn vignette_of(value: Option<&std::ffi::OsStr>) -> Vignette {
+    match value
+        .and_then(|v| v.to_str())
+        .map(|v| v.trim().to_ascii_lowercase())
+    {
+        None => Vignette::Whole,
+        Some(v) if v == "0" || v == "off" || v == "false" => Vignette::Keep,
+        Some(v) if v == "tint" => Vignette::Tint,
+        Some(_) => Vignette::Whole,
+    }
+}
+
+/// `LARP_NO_VIGNETTE` as one word, read once. This fork's default is to leave the
+/// vignette out, so the variable says what to keep rather than what to drop.
+fn vignette() -> Vignette {
+    static ON: std::sync::OnceLock<Vignette> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| vignette_of(std::env::var_os("LARP_NO_VIGNETTE").as_deref()))
+}
+
+/// The switches, read once. `LARP_NO_SCREEN_OVERLAY`, `LARP_NO_SCREEN_GRADIENT`
+/// and `LARP_NO_DOF` each ask in at `1`; the vignette is the one this fork asks
+/// for on its own account ([`vignette_of`]).
 pub(super) fn asked() -> Strips {
     static ASKED: std::sync::OnceLock<Strips> = std::sync::OnceLock::new();
     *ASKED.get_or_init(|| {
         let on = |name: &str| std::env::var_os(name).is_some_and(|v| v == "1");
         Strips {
-            vignette: on("LARP_NO_VIGNETTE"),
+            vignette: vignette() == Vignette::Whole,
             overlay: on("LARP_NO_SCREEN_OVERLAY"),
             gradient: on("LARP_NO_SCREEN_GRADIENT"),
             dof: on("LARP_NO_DOF"),
@@ -56,8 +90,7 @@ pub(super) fn asked() -> Strips {
 /// (constants 0x210..0x24c), which may be the focus mode's waves toward what it points at
 /// (player report on 1.2.3, Vignette Off; not confirmed). `1` leaves out both, as before.
 pub(super) fn vignette_tint_only() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_NO_VIGNETTE").is_some_and(|v| v == "tint"))
+    vignette() == Vignette::Tint
 }
 
 /// `s_cbranch_scc1 +83` and the `s_branch +83` that replaces it.
@@ -668,6 +701,21 @@ mod tests {
         assert!(patches(&p, GRADIENT).is_empty());
     }
 
+    /// The fork asks for the vignette to go on its own: unset is the whole thing,
+    /// and only `0`, `off` or `false` brings the title's look back. `tint` is its
+    /// own answer, so neither of the other readings is caught by it.
+    #[test]
+    fn the_vignette_is_asked_for_until_told_otherwise() {
+        let os = std::ffi::OsStr::new;
+        assert_eq!(vignette_of(None), Vignette::Whole);
+        assert_eq!(vignette_of(Some(os("1"))), Vignette::Whole);
+        assert_eq!(vignette_of(Some(os(" 1 "))), Vignette::Whole);
+        assert_eq!(vignette_of(Some(os("TINT"))), Vignette::Tint);
+        assert_eq!(vignette_of(Some(os("0"))), Vignette::Keep);
+        assert_eq!(vignette_of(Some(os("off"))), Vignette::Keep);
+        assert_eq!(vignette_of(Some(os("OFF"))), Vignette::Keep);
+        assert_eq!(vignette_of(Some(os(""))), Vignette::Whole);
+    }
     #[test]
     fn only_the_named_programs_are_looked_at() {
         let all = Strips {
