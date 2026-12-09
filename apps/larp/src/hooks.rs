@@ -3,7 +3,7 @@
 //! what a hook learns goes to the graphics side.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 static FENCE_WAIT_ORIG: AtomicUsize = AtomicUsize::new(0);
 static DEFAULT_COMPARE: AtomicUsize = AtomicUsize::new(0);
@@ -1296,6 +1296,45 @@ static PHASE_INVOKE: AtomicUsize = AtomicUsize::new(0);
 static PHASE_ID: AtomicUsize = AtomicUsize::new(0);
 static PHASE_NAMES: std::sync::OnceLock<Vec<(&'static str, &'static str)>> = std::sync::OnceLock::new();
 
+/// Diagnostics: how often the title called each phase number, and over how
+/// many reported frames. A settings key can route a whole phase away - the sun
+/// shadows at Medium and at High drop the title's own "hair cascade shadows",
+/// which is why the hair stops casting and nothing else looks wrong - and no
+/// picture-level report shows a phase missing. This does, and it needs no
+/// profiler build.
+#[cfg(feature = "diagnostics")]
+static PHASE_SEEN: [AtomicU32; 256] = [const { AtomicU32::new(0) }; 256];
+/// Phase calls since the start, for the cadence of [`phase_census`].
+#[cfg(feature = "diagnostics")]
+static PHASE_CALLS: AtomicU32 = AtomicU32::new(0);
+
+/// Diagnostics: every 6000th phase call, the phase numbers called since the
+/// start, named. Compare two runs of the same scene at two settings and the
+/// phase that went away is the answer; `hooks` names the ones we know, and the
+/// rest are the number alone.
+#[cfg(feature = "diagnostics")]
+fn phase_census() {
+    let names = PHASE_NAMES.get();
+    let list: Vec<String> = PHASE_SEEN
+        .iter()
+        .enumerate()
+        .filter(|(_, seen)| seen.load(Ordering::Relaxed) != 0)
+        .map(|(id, seen)| {
+            let name = names
+                .and_then(|names| names.get(id))
+                .map_or("", |(text, _)| text)
+                .split_once(": ")
+                .map_or("", |(_, name)| name);
+            format!("{id} {name} x{}", seen.load(Ordering::Relaxed))
+        })
+        .collect();
+    tracing::info!(
+        "title's render phases called since the start: {} of 256 - {}",
+        list.len(),
+        list.join(", ")
+    );
+}
+
 /// In place of the title's call of a render phase: the same call, with the
 /// phase named to the layer for as long as it records
 /// (`larp_hle::cardzones::title_records`), and a zone on this thread.
@@ -1304,6 +1343,18 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(PHASE_INVOKE.load(Ordering::Acquire)) };
     // SAFETY: the title's record of the phase, which it is about to read.
     let id = unsafe { ((phase + PHASE_ID.load(Ordering::Relaxed)) as *const u32).read_unaligned() };
+    #[cfg(feature = "diagnostics")]
+    if let Some(seen) = PHASE_SEEN.get(id as usize) {
+        seen.fetch_add(1, Ordering::Relaxed);
+    }
+    // Reported from here, on the count of phase calls, not from
+    // `frame_render_phases_create`: that function builds the title's phase list
+    // and runs a handful of times (world starts), not once a frame, so a census
+    // keyed to it never reaches its own bound and prints nothing.
+    #[cfg(feature = "diagnostics")]
+    if PHASE_CALLS.fetch_add(1, Ordering::Relaxed) % 6000 == 5999 {
+        phase_census();
+    }
     let names = PHASE_NAMES.get().and_then(|names| names.get(id as usize)).copied();
     let _zone = larp_tracy::Zone::named(names.map_or("title records a phase", |n| n.1));
     let before = larp_hle::cardzones::title_records(names.map(|n| n.0));
@@ -1312,12 +1363,13 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     result
 }
 
-/// In a build that is a profiler's client: detours the title's call of a
-/// render phase in the image at `base`, if it is a build we have it for,
-/// so the zones of the card's time are grouped by the phase whose work
-/// they are. Call before the title runs.
+/// In a build that is a profiler's client, or a diagnostics one: detours the
+/// title's call of a render phase in the image at `base`, if it is a build we
+/// have it for, so the zones of the card's time are grouped by the phase whose
+/// work they are, and - diagnostics - so the phases the title reached this run
+/// are counted and named ([`phase_census`]). Call before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
-    if !larp_tracy::ON {
+    if !larp_tracy::ON && !cfg!(feature = "diagnostics") {
         return;
     }
     const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases";
