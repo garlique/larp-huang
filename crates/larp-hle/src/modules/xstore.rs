@@ -1,8 +1,9 @@
 //! XStore as an offline console answers it: the game's own licence is
-//! local and active (a full, owned game); the user owns no add-ons; what
-//! needs the store service (catalog, consumables, purchase and update
-//! pages, collection ids, update checks) fails with the documented store
-//! network error.
+//! local and active (a full, owned game); the user owns no add-ons but
+//! those named in `LARP_OWNED` (durables the user bought on their own
+//! console account, whose licences are then valid); what needs the store
+//! service (catalog, consumables, purchase and update pages, collection
+//! ids, update checks) fails with the documented store network error.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{c_char, c_void};
@@ -141,18 +142,55 @@ extern "system" fn license_for_package_async(
     let ours = text(package).is_some_and(|p| p == xpackage::identifier());
     license_for(ours, block)
 }
-/// The user owns no durables: their licences are not valid.
+/// The store ids of the add-ons the user owns on their own console account
+/// (`LARP_OWNED`: ids separated by commas, as the store names them, such as
+/// `9PN4LLBR8RCH`, an edition upgrade). Not set: none, as before. Only the
+/// durables named here get a valid licence; nothing is granted by pattern
+/// or to every id the title asks. What larp mounts is unchanged: an add-on's
+/// own files have to be in the title's folder already, see `xpackage`.
+fn owned_ids() -> &'static [String] {
+    static OWNED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    OWNED.get_or_init(|| {
+        let ids = parse_owned_ids(&std::env::var("LARP_OWNED").unwrap_or_default());
+        tracing::info!(owned = ?ids, "store: add-ons the user owns (LARP_OWNED)");
+        ids
+    })
+}
+
+/// `LARP_OWNED` read as a list of ids: separated by commas, each trimmed
+/// and upper cased, an empty part left out. Nothing named: nothing owned.
+fn parse_owned_ids(of: &str) -> Vec<String> {
+    of.split(',')
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// Whether a store id is one of those named. The store writes an id in one
+/// case, a player setting the variable may not, so case is not asked about.
+fn holds(named: &[String], store_id: &str) -> bool {
+    named.iter().any(|n| n.eq_ignore_ascii_case(store_id))
+}
+
+/// A durable's licence is valid if the user owns it ([`owned_ids`]). Every
+/// id asked is said once, with the answer, so the ids a title asks for can
+/// be read from the log and named in `LARP_OWNED`.
 extern "system" fn license_for_durables_async(
     _: This,
     _: Handle,
     store_id: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    tracing::debug!(
-        store_id = text(store_id).unwrap_or_default(),
-        "store: durable not owned"
-    );
-    license_for(false, block)
+    let id = text(store_id).unwrap_or_default();
+    let owned = holds(owned_ids(), &id);
+    static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !holds(&said, &id) {
+        said.push(id.clone());
+        tracing::info!(store_id = %id, owned, "store: durable licence asked");
+    }
+    drop(said);
+    license_for(owned, block)
 }
 extern "system" fn license_result(_: This, block: *mut AsyncBlock, out: *mut Handle) -> HRESULT {
     xasync::result(block, (&raw const LICENSE_CALL).cast(), out)
@@ -410,3 +448,51 @@ static VTABLE: Methods<76> = Methods([
     missing::<74> as *const (),              // 0x250
     product_page_ui_async as *const (),      // 0x258
 ]);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Unset (or empty, or all separators): the answer is as it was before
+    /// `LARP_OWNED`, that the user owns no add-ons.
+    #[test]
+    fn nothing_named_is_nothing_owned() {
+        for raw in ["", "   ", ",,, ", " , , "] {
+            assert!(parse_owned_ids(raw).is_empty(), "{raw:?} names an id");
+        }
+        let none = parse_owned_ids("");
+        for id in ["9PN4LLBR8RCH", "0000000000", "*"] {
+            assert!(!holds(&none, id), "{id} is held with nothing named");
+        }
+    }
+
+    /// Ids separated by commas, spaces around them forgiven, one case kept.
+    #[test]
+    fn the_list_is_trimmed_and_kept_apart() {
+        assert_eq!(
+            parse_owned_ids("AAAA1111BBBB,CCCC2222DDDD"),
+            ["AAAA1111BBBB".to_string(), "CCCC2222DDDD".to_string()]
+        );
+        assert_eq!(
+            parse_owned_ids(" aaaa1111bbbb "),
+            ["AAAA1111BBBB".to_string()]
+        );
+        // A stray separator does not name an id of the empty string.
+        assert_eq!(parse_owned_ids("AAAA1111BBBB,,CCCC2222DDDD,").len(), 2);
+    }
+
+    /// The invariant of the whole feature: only a named id is held. Not a
+    /// prefix of one, not a longer one, not an id asked for by a title that
+    /// has not been answered yet.
+    #[test]
+    fn only_a_named_id_is_held() {
+        let owned = parse_owned_ids("AAAA1111BBBB,CCCC2222DDDD");
+        assert!(holds(&owned, "AAAA1111BBBB"));
+        // The store's case and the player's case are the same id.
+        assert!(holds(&owned, "aaaa1111bbbb"));
+        assert!(!holds(&owned, "AAAA1111BBB"));
+        assert!(!holds(&owned, "AAAA1111BBBBX"));
+        assert!(!holds(&owned, "EEEE3333FFFF"));
+        assert!(!holds(&owned, ""));
+    }
+}
