@@ -281,6 +281,9 @@ pub fn run(
     crate::hooks::lod_scale(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
+    // The title's weather, stuck by a forced-weather lock that never clears (retail
+    // 1.0.2.1 only), released before any title thread runs (sov87's fix, GPL-3.0-or-later).
+    crate::weather::install(&hash, image.base());
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mapmouse::install(image.base()) };
