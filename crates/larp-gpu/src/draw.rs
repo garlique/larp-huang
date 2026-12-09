@@ -1649,6 +1649,38 @@ pub(crate) fn input_report(frames: f64) {
         n(1)
     );
 }
+/// `LARP_HEAP_SWEEP=0`: leave the heap's buffer slots that no event named
+/// unexamined, in a diagnostics build.
+///
+/// The sweep is a validator, not the work: it looks at a `SWEEP_PASSES`th of
+/// the heap's slots at every pass to report whether the events that name slots
+/// missed one (`HEAP_SWEEP_FOUND`), and brings what it finds up to date exactly
+/// as a named slot is. In one run that was most of what a pass looked at, 5,216
+/// of its 5,993 slots every frame, and it has found nothing there or in 45
+/// reports of another run - so a frame time read from a diagnostics build is
+/// the validator's as much as the pass's. Off, the pass keeps the slots the
+/// events named and nothing checks them, and the report line says so. On, as it
+/// is by default: the check exists to be run.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn heap_sweep_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        // Unset means on, the one thing `switch::on` reads the other way; set
+        // to anything at all, it reads as every switch does - `0`, `off`,
+        // `false`, `no` and an empty value off, `1`, `on`, `true`, `yes` on,
+        // and an unknown value on with the warning `switch::on` gives.
+        let off = std::env::var_os("LARP_HEAP_SWEEP").is_some()
+            && !larp_core::switch::on("LARP_HEAP_SWEEP");
+        if off {
+            tracing::warn!(
+                "heap buffer views: the diagnostics sweep is off (LARP_HEAP_SWEEP=0); the pass reports \
+                 what the events named, and nothing checks those events"
+            );
+        }
+        !off
+    })
+}
+
 /// Passes over the view heap's buffer views for shaders that pick them by
 /// index ([`State::heap_buffers`]), and the microseconds they took.
 pub(crate) static HEAP_BUFFER_PASSES: AtomicU64 = AtomicU64::new(0);
@@ -3955,7 +3987,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let named = slots.len();
         #[cfg(feature = "diagnostics")]
-        if !all {
+        if heap_sweep_on() && !all {
             let share = host.buffer_slot_count().div_ceil(SWEEP_PASSES);
             let swept = host.buffer_slots_from(picks.cursor, share);
             picks.cursor = match swept.last() {
@@ -8118,5 +8150,66 @@ mod hud_scissors_reuse_tests {
         map_hud_scissors_into(&mut output, &[], viewport);
         assert!(output.is_empty());
         assert_eq!(output.capacity(), capacity);
+    }
+}
+
+/// `LARP_HEAP_SWEEP` read by the words the switch takes. Read once per
+/// process, so each value is tried in a process of its own, as
+/// `host::timing_switch_tests` does for `LARP_GPU_TIMING`.
+#[cfg(all(test, feature = "diagnostics"))]
+mod heap_sweep_switch_tests {
+    /// What a process started by [`child`] expects the switch to read as.
+    const EXPECT: &str = "LARP_HEAP_SWEEP_TEST_EXPECT";
+    /// This test, as `--exact` names it: the process started again runs only it.
+    const THIS: &str = "draw::heap_sweep_switch_tests::off_words_turn_the_sweep_off";
+
+    /// Starts this test binary again for this test with `LARP_HEAP_SWEEP` set
+    /// to `value`, and says what it printed if it did not pass.
+    fn child(value: &str, expect: &str) -> Result<(), String> {
+        let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+            .args(["--exact", THIS, "--test-threads=1"])
+            .env(EXPECT, expect)
+            .env("LARP_HEAP_SWEEP", value)
+            .output()
+            .expect("the test binary started again");
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if out.status.success() && said.contains("1 passed;") {
+            Ok(())
+        } else {
+            Err(said)
+        }
+    }
+
+    /// Unset and the on words keep the validator; `0`, `off`, `false`, `no`
+    /// and an empty value turn it off.
+    #[test]
+    fn off_words_turn_the_sweep_off() {
+        match std::env::var(EXPECT).as_deref() {
+            Ok("on") => assert!(super::heap_sweep_on(), "LARP_HEAP_SWEEP"),
+            Ok("off") => assert!(!super::heap_sweep_on(), "LARP_HEAP_SWEEP"),
+            Ok(other) => panic!("{EXPECT} is {other:?}"),
+            Err(_) => {
+                for value in ["1", "on", "true", "yes"] {
+                    child(value, "on")
+                        .unwrap_or_else(|said| panic!("{value:?} did not read as on:\n{said}"));
+                }
+                for value in ["0", "off", "false", "no", ""] {
+                    child(value, "off")
+                        .unwrap_or_else(|said| panic!("{value:?} did not read as off:\n{said}"));
+                }
+                // And the default, unset, is on: the check exists to be run.
+                let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+                    .args(["--exact", THIS, "--test-threads=1"])
+                    .env(EXPECT, "on")
+                    .env_remove("LARP_HEAP_SWEEP")
+                    .output()
+                    .expect("the test binary started again");
+                assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            }
+        }
     }
 }

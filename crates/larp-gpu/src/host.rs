@@ -15107,9 +15107,13 @@ impl Meter {
                     crate::descriptor::host::FREED_SLOTS[i].swap(0, Ordering::Relaxed) as f64
                         / line_frames
                 });
-                // The sweep is a diagnostics build's (`crate::draw`'s pass).
+                // The sweep is a diagnostics build's (`crate::draw`'s pass),
+                // and `LARP_HEAP_SWEEP=0` leaves it out; said here, because a
+                // frame time from a build with it off is not one with it on.
                 #[cfg(feature = "diagnostics")]
-                let sweep = {
+                let sweep = if !crate::draw::heap_sweep_on() {
+                    "the sweep is off (LARP_HEAP_SWEEP=0): the events that name slots went unchecked".to_owned()
+                } else {
                     let found = [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_SWEEP_FOUND[i].load(Ordering::Relaxed));
                     format!(
                         "{:.0} as the sweep's share; slots the sweep found changed that none of those had named, so far: {} \
