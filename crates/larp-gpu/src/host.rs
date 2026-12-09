@@ -5241,9 +5241,13 @@ static RELAY_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atom
 
 /// Since the last frame-rate line, with [`inflight_fetch`]: pieces merged
 /// from the slots their flights fetched them to, their bytes, landings that
-/// went the old way because a plan's pieces overflowed the slots, and
-/// landings that fetched the old way (for any reason, overflow too).
-static INFLIGHT_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// went the old way because a plan's pieces overflowed the slots, landings
+/// that fetched the old way (for any reason, overflow too), the pieces of a
+/// landing whose bytes were looked for among what a fetch the old way brought
+/// ([`CardInflight::brought`]), and the entries of `brought` those looks
+/// scanned: a piece scans all of them, so the last two together say what one
+/// landing paid for a list that is not indexed.
+static INFLIGHT_STATS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 /// After a fetch the old way taken with the queue's count at `after`, for
 /// plans whose highest send is `landed`: up to which send the notes of
@@ -7821,14 +7825,35 @@ fn late_line(frames: f64) {
             let i: Vec<f64> = INFLIGHT_STATS.iter().map(|i| i.swap(0, Ordering::Relaxed) as f64 / frames).collect();
             tracing::debug!(
                 "card copies' pieces fetched inside their flights per frame: {:.1} pieces \
-                 ({:.2} MB) merged with no fetch of their own; {:.1} landings fetched after their flight (the wait above), {:.1} of \
-                 them because a flight's pieces overflowed the slots",
+                 ({:.2} MB) merged with no fetch of their own; {:.1} landings fetched after their flight (the wait above), \
+                 {:.1} of them because a flight's pieces overflowed the slots; pieces looked for among what a fetch the old \
+                 way brought {:.1}, of {:.1} entries those looks scanned ({:.0} per piece)",
                 i[0],
                 i[1] / (1 << 20) as f64,
                 i[3],
                 i[2],
+                i[4],
+                i[5],
+                if i[4] > 0.0 { i[5] / i[4] } else { 0.0 },
             );
         }
+    }
+    {
+        let w: Vec<f64> =
+            crate::watch::WROTE.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+        let f: Vec<f64> = FLUSHES.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+        tracing::debug!(
+            "title memory written at submission, per frame: {:.0} calls, of them {:.0} finding no submission's one asking \
+             standing (no lock taken) and {:.0} taking the journal's exclusive lock to find the asking had ended, \
+             {:.0} pages stamped (the wait for that lock is the line above, the journal's); submission batches flushed: \
+             {:.0} with copies gathered, {:.0} with none",
+            w[0],
+            w[1],
+            w[2],
+            w[3],
+            f[1],
+            f[0],
+        );
     }
     {
         let [pages, runs, bytes] = crate::shadow::merged_stats().map(|n| n as f64 / frames);
@@ -10098,6 +10123,8 @@ impl Host {
                         }
                         let slot = inflight.fetched.1 + (k % slots) as usize * INFLIGHT_SLOT as usize;
                         // Bytes a fetch the old way brought after this flight ran.
+                        INFLIGHT_STATS[4].fetch_add(1, Ordering::Relaxed);
+                        INFLIGHT_STATS[5].fetch_add(inflight.brought.len() as u64, Ordering::Relaxed);
                         let newer: Vec<(usize, usize)> = inflight
                             .brought
                             .iter()
@@ -13853,6 +13880,16 @@ const WIDE_FROM: usize = 4;
 /// submitting thread spent in jobs itself.
 static WIDE_REFRESH: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
+/// Since the last frame-rate line, of [`Batch::flush`]: those called on a
+/// batch with nothing gathered, and those with something.
+///
+/// `title_written` calls it at the head of every title buffer copy of a list's
+/// steps, and `flush` clears `Batch::index` before it looks at what is
+/// gathered: an empty batch therefore walks a table whose capacity `KEEP_BYTES`
+/// lets reach 16,384 entries. Which of the two a frame's flushes are is what
+/// these two say.
+static FLUSHES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// A submission's refreshes not done yet, merged per buffer copy into the
 /// range that covers them: done before a step that writes title memory or
 /// gives a range to shaders, and before the lists run.
@@ -14044,6 +14081,7 @@ impl Batch {
             return;
         }
         let _zone = larp_tracy::zone!("flush: refreshes");
+        FLUSHES[usize::from(!self.refreshes.is_empty())].fetch_add(1, Ordering::Relaxed);
         self.index.clear();
         let _phase = crate::vmcalls::enter(if self.refreshes.len() >= WIDE_FROM {
             crate::vmcalls::Phase::RefreshWide

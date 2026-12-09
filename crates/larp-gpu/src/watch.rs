@@ -326,15 +326,29 @@ pub(crate) fn ask_once_end() {
     }
 }
 
+/// Since the last frame-rate line, of [`wrote`]: the calls, those that came
+/// back without taking the journal's lock because no submission's one asking
+/// stands (or wrote nothing), those that took the lock to find the asking had
+/// ended meanwhile, and the pages stamped.
+///
+/// This is the path every title buffer copy ends on, and the journal's lock is
+/// exclusive: the refreshes a submission spreads over threads read the same
+/// journal ([`writes`], [`journal_read`]). Whether that is a bottleneck is what
+/// these four say, with [`LOCK_WAITS`]'s time for the journal's lock.
+pub(crate) static WROTE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
 /// We wrote title memory `[at, at + len)` while a submission's one asking
 /// stands (the title's buffer copies, done at submission): its pages count
 /// as written after that asking, so the refreshes that follow copy them.
 pub(crate) fn wrote(at: usize, len: usize) {
+    WROTE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if !kept() || len == 0 {
+        WROTE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return;
     }
     let mut j = journal_write();
     if !j.kept {
+        WROTE[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return;
     }
     j.asked += 1;
@@ -342,6 +356,7 @@ pub(crate) fn wrote(at: usize, len: usize) {
     j.ahead_asked = now;
     for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
         j.written.insert(page, now);
+        WROTE[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
