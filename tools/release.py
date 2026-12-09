@@ -178,6 +178,34 @@ def vendor_root(args):
     return bin_ if all(os.path.isdir(os.path.join(bin_, d)) for d in VENDOR_DIRS) else None
 
 
+def check_replacements():
+    """Stop a release that would ship another build's replacement containers.
+
+    A container's bytes depend on the flags dxc ran with, and one of them is the
+    `diagnostics` feature: with it on, the `RaytraceVBuffer_*` replacements carry
+    their per-wave `rt_count` counters, which cost a wave an atomic add per
+    counter, per ray-path, and run with how much glass is on the screen. The
+    build records the flags of every container it writes
+    (`apps/larp/build_support/dxc_cache.rs`), and this releases always builds
+    plain, so a recorded container naming the counters is a diagnostics build's
+    left in the folder. v0.45 shipped six of them and gave back the frame time
+    71dcc2c took them out for.
+    """
+    out = os.path.join(ROOT, "target", "shader-replace.dxil-flags")
+    if not os.path.isfile(out):
+        die("target/shader-replace.dxil-flags is missing; cargo build writes it, and it is the only "
+            "thing that says what flags the containers in target/shader-replace were compiled with")
+    with open(out, encoding="utf-8") as f:
+        rows = [line.rstrip("\n").split("\t", 1) for line in f]
+    rows = [r for r in rows if len(r) == 2]
+    if not rows:
+        die(f"{out}: nothing is recorded in it, so nothing in target/shader-replace is accounted for")
+    counted = [r[1].strip() for r in rows if "LARP_RT_COUNTS" in r[0]]
+    if counted:
+        die(f"{len(counted)} replacement containers were compiled with the diagnostics counters "
+            f"(one is {counted[0]}); a release is built without them, so run the release build again")
+
+
 def pack(args, release, exe, build_txt, readme_txt):
     out = os.path.abspath(os.path.join(ROOT, "..", f"larp-v{release}-windows-{'UPDATE' if args.update_only else 'FULL'}.zip"))
     bin_ = vendor_root(args)
@@ -187,6 +215,7 @@ def pack(args, release, exe, build_txt, readme_txt):
     shader = os.path.join(ROOT, "target", "shader-replace")
     if not os.path.isdir(shader):
         die("target/shader-replace is missing; cargo build makes it")
+    check_replacements()
     n = 0
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
         def add(path, arc):

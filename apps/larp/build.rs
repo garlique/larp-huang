@@ -30,6 +30,7 @@
 //! next build. A build that wrote into that folder is therefore followed by
 //! one more run of the script, which writes nothing.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
@@ -68,6 +69,8 @@ fn source_commit() {
 mod shader_sources;
 #[path = "build_support/dxc_path.rs"]
 mod dxc_path;
+#[path = "build_support/dxc_cache.rs"]
+mod dxc_cache;
 use shader_sources::source_files;
 
 fn main() {
@@ -166,29 +169,13 @@ fn dxc() -> PathBuf {
 
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
-fn compile(
-    dxc: &Path,
-    from: &Path,
-    to: &Path,
-    profile: &str,
-    heap_size: Option<u32>,
-    opt_flag: &str,
-) -> Result<(), String> {
+///
+/// `args` is `dxc_cache::dxc_args`'s answer for the variant, which is also
+/// what the record stores beside the container it wrote.
+fn compile(dxc: &Path, from: &Path, to: &Path, args: &[String]) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
-    command.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", opt_flag, "-Qstrip_reflect", "-Qstrip_debug"]);
-    // A replacement's per-wave diagnostics counters (`rt_count`, README "Ray
-    // tracing"): compiled in only where the report reads them, because in a
-    // plain build they cost an atomic add per counter per wave to one cache
-    // line of one buffer, and the numbers go nowhere.
-    if std::env::var_os("CARGO_FEATURE_DIAGNOSTICS").is_some() {
-        command.arg("-DLARP_RT_COUNTS");
-    }
-    if let Some(size) = heap_size {
-        // No -validator-version pin: dxc 1.8 (the current Windows SDK) rejects
-        // 1.9, and the DXIL it emits is what every existing replacement uses.
-        command.arg(format!("-DLARP_VIEW_HEAP_SIZE={size}u"));
-    }
+    command.args(args);
     let run = command
         .arg(from)
         .arg("-Fo")
@@ -264,8 +251,20 @@ fn replacements() {
     if compiler.is_file() {
         include = include.max(modified(&compiler));
     }
+    // Whether this build wants the replacements' per-wave counters, and where
+    // the flags every kept container was compiled with are recorded. The
+    // record is beside the replacement folder, not in it: a package ships the
+    // folder's files as they are (`dxc_cache`, and `tools/release.py`).
+    let counts = std::env::var_os("CARGO_FEATURE_DIAGNOSTICS").is_some();
+    let record_path = repo.join("target").join("shader-replace.dxil-flags");
+    // An input like any other: a record deleted or edited by hand asks for the
+    // containers it cannot vouch for. The script writes it only when it
+    // compiled something, so a build that recompiles nothing does not move it.
+    println!("cargo:rerun-if-changed={}", record_path.display());
+    let mut record: BTreeMap<dxc_cache::Key, String> =
+        dxc_cache::parse(&std::fs::read_to_string(&record_path).unwrap_or_default());
     let mut failed: Vec<String> = Vec::new();
-    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str)> = Vec::new();
+    let mut jobs: Vec<(&Path, PathBuf, dxc_cache::Key, Vec<String>, String)> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -318,10 +317,27 @@ fn replacements() {
         for (dir, heap_size, opt_flag) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let to = dir.join(format!("{name}.dxil"));
-            if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+            let args = dxc_cache::dxc_args(profile, opt_flag, heap_size, counts);
+            let want = dxc_cache::flags_of(&args);
+            let key = dxc_cache::key_of(to.strip_prefix(&out).unwrap_or(to.as_path()));
+            // The newest of this source, every include, and the compiler: what
+            // a kept container has to be as new as, as it was before this
+            // script knew the flags. And as new is not enough: a container
+            // compiled with the counters on cannot stand in for one the same
+            // source compiles with them off, which is what let a release build
+            // after a diagnostics check ship `RaytraceVBuffer_*` programs
+            // paying an atomic add per counter per wave (v0.45's glass dip).
+            let newest = [from, include].into_iter().flatten().max();
+            // A source whose time cannot be read is one we cannot call older
+            // than the container: compile it, as the old check did not.
+            let out_of_date = match newest {
+                Some(newest) => dxc_cache::need_compile(record.get(&key), modified(&to), &want, newest),
+                None => true,
+            };
+            if !out_of_date {
                 continue;
             }
-            jobs.push((path.as_path(), to, profile, heap_size, opt_flag));
+            jobs.push((path.as_path(), to, key, args, want));
         }
     }
     if !jobs.is_empty() {
@@ -331,16 +347,21 @@ fn replacements() {
         let workers = parallel_jobs().min(jobs.len());
         let next = AtomicUsize::new(0);
         let compile_failed = Mutex::new(Vec::new());
+        // Only what was written: a failed compile leaves the old container
+        // there, and the record must go on naming the flags that made it.
+        let compiled = Mutex::new(Vec::new());
         std::thread::scope(|scope| {
             for _ in 0..workers {
                 scope.spawn(|| {
                     loop {
                         let index = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&(from, ref to, profile, heap_size, opt_flag)) = jobs.get(index) else {
+                        let Some((from, to, key, args, want)) = jobs.get(index).map(|j| (j.0, &j.1, &j.2, &j.3, &j.4))
+                        else {
                             break;
                         };
-                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag) {
-                            compile_failed.lock().unwrap().push((index, e));
+                        match compile(&compiler, from, to, args) {
+                            Ok(()) => compiled.lock().unwrap().push((key.clone(), want.clone())),
+                            Err(e) => compile_failed.lock().unwrap().push((index, e)),
                         }
                     }
                 });
@@ -349,6 +370,18 @@ fn replacements() {
         let mut compile_failed = compile_failed.into_inner().unwrap();
         compile_failed.sort_by_key(|(index, _)| *index);
         failed.extend(compile_failed.into_iter().map(|(_, e)| e));
+        for (key, want) in compiled.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            record.insert(key, want);
+        }
+        // Written only when something was compiled: an unchanged record must
+        // not ask for the next build's script run, which would ask for this one.
+        if failed.is_empty()
+            && let Err(e) = std::fs::write(&record_path, dxc_cache::text(&record))
+        {
+            // The containers are right and the record is not: the next build
+            // recompiles them, which costs time and is never wrong.
+            println!("cargo:warning={} : {e}; the replacement flags are not recorded", record_path.display());
+        }
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
 }
