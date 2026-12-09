@@ -210,14 +210,28 @@ RayQuery<RAY_FLAG_NONE> q; q.TraceRayInline(scene, flags, mask, ray); ...
 
 Three rules a walk has to keep, each one paid for in a measured frame.
 
-- A candidate loop ends when the ray's record budget is spent. On the console the
-  walk stops adding hits and shortens the ray; a `RayQuery` has no such lever, so
-  a loop that only commits keeps enumerating candidates to the ray's `tmax`, each
-  one running the material record chase and the alpha test for a record that can
-  no longer be written. Commit the candidate, then `Abort()` and break, once the
-  site's own record counter has passed its limit. `6d7fe7745ab9c6d8` does this at
-  all six of its walks and the cost was 33 ms a frame with a windshield across the
-  screen before it.
+- A candidate loop ends when the ray's record budget is spent, and it ends the way
+  that walk's own cap stop ends: leave the state that stop leaves, `Abort()`, and
+  commit nothing. On the console the walk stops adding hits once its budget is gone
+  and shortens the ray; a `RayQuery` can do neither, so the loop goes on enumerating
+  candidates to the ray's `tmax` (1.5e18) and pays a `Proceed()` and the first half of
+  the body for every one. Past the budget the body's own branch skips the material
+  chase and the alpha test and writes no record, so the walk is all there is to save.
+  The state to leave is the one the code after the exit reads as "the walk ran out":
+  the cap flag all ones at walks 1, 3 and 7, and the pass count at the cap at walks
+  2, 4, 5 and 6, where it is the count the code after compares with the cap (set it
+  to the cap, the value the cap stop itself leaves). `6d7fe7745ab9c6d8` does this at
+  its six budgeted walks; the cost was 33 ms a frame with a windshield across the
+  screen before any of it.
+- Do not commit the candidate in hand at that stop, which is what 71dcc2c did and
+  what cost everyone's hair its shadow. Past the budget the candidate's alpha has
+  not been tested, and the code after the exit takes the commit's `T` and pointers
+  for the records' own, so the ray answers with an untested surface from deeper down
+  in place of the hair it hit. It is the hair and the glass that take this stop: a
+  candidate failing the alpha test costs one record, and one marks the whole budget
+  gone (`_15455 ? _832 : 1u`), so a ray grazing hair arrives here with its budget
+  spent. Stop before the body, not after it: cheaper by 18 instructions, and the
+  records the walk did write are the answer.
 - The candidate body samples through the console's waterfall over the wave's
   textures. The console's listing runs the alpha test inside a loop over the
   distinct textures of the wave, so the descriptor is uniform in each pass. One

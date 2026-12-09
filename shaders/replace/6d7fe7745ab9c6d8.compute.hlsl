@@ -46,6 +46,17 @@
 //   at most as many candidates as node visits (the console's count, a scalar, even counts the
 //   wave's passes). So the host's stop never ends a ray the console would not have ended; it may
 //   let one go on that the console would have ended;
+//   - sites 1 to 6 end a second time, before the body, where the ray's record budget is
+//     spent (_12686 and _1203 with _832, _17129 and _20348 with _16854, _5538 and _8585 with
+//     _5265). The console's walk has no such stop: it goes on committing candidates to the cap,
+//     and a per-lane query pays a Proceed() for each, which is the 33 ms of a screen full of
+//     glass. The host ends it instead with the state its cap stop leaves, and commits nothing:
+//     the flag (_13053, _1564) all ones at sites 1 and 3, and the pass count at the cap
+//     (_17110, _20331, _5521, _8568 = _1013) at sites 2, 5, 4 and 6, which is what the code
+//     after those exits compares with the cap (0x7390, 0x89E4). A candidate past the budget has
+//     no tested alpha (the body's `_12686 < _832` branch is what tests it), so committing one
+//     makes the ray answer with an untested surface instead of the hair the records hold: see
+//     README "Three rules a walk has to keep";
 // - the title memory by address (t254, t255, u253), which only the walks and the reads above
 //   used, is not bound.
 // - each view table's slot is read once: the 30 dwords of the table lists (t252) the code reads, 99
@@ -1063,10 +1074,20 @@ void comp_main()
                                                         rq.Abort();
                                                         break;
                                                     }
-                                                    // The walk's record budget for this ray is spent: a later candidate adds
-                                                    // nothing. Commit it as the hit and end the query, instead of walking the
-                                                    // rest of the world behind the ray for no record.
-                                                    bool rq1_full = _12686 >= _832;
+                                                    // The walk's record budget for this ray is spent: no later candidate can add a
+                                                    // record. So end the query where the title's own stop ends a walk, and leave what
+                                                    // that stop leaves: the state the code after the exit reads as "the walk ran out",
+                                                    // and no commit of the candidate in hand, which the walk never tested. Committing
+                                                    // that candidate instead is what 71dcc2c did, and the code after the exit took its
+                                                    // T and its pointers for the records' own: a ray whose budget went off the first
+                                                    // panes and the hair behind them answered with an untested surface from deeper
+                                                    // down, and the hair lost its hit, and with it its shadow.
+                                                    if (_12686 >= _832)
+                                                    {
+                                                        _13053 = 4294967295u;
+                                                        rq.Abort();
+                                                        break;
+                                                    }
                                                     float _14451 = rq.CandidateTriangleRayT();
                                                     uint _14452 = asuint(_14451);
                                                     float _14472 = rq.CandidateTriangleBarycentrics().x;
@@ -1548,12 +1569,6 @@ void comp_main()
                                                     if (_15492)
                                                     {
                                                         rq.CommitNonOpaqueTriangleHit();
-                                                        if (rq1_full)
-                                                        {
-                                                            // Nothing further can be recorded: the hit stands, so stop.
-                                                            rq.Abort();
-                                                            break;
-                                                        }
                                                     }
                                                 }
                                                 if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
@@ -2984,8 +2999,15 @@ void comp_main()
                                                             rq.Abort();
                                                             break;
                                                         }
-                                                        // The record budget is spent: the commit below ends the query (see walk 1).
-                                                        bool rq2_full = _17129 >= _16854;
+                                                        // The record budget is spent: end the walk with the state its own cap stop
+                                                        // leaves (see walk 1), and commit nothing. This walk leaves no flag: the count at
+                                                        // the cap is what the code after the exit reads.
+                                                        if (_17129 >= _16854)
+                                                        {
+                                                            _17110 = _1013;
+                                                            rq.Abort();
+                                                            break;
+                                                        }
                                                         float _18883 = rq.CandidateTriangleRayT();
                                                         uint _18884 = asuint(_18883);
                                                         float _18904 = rq.CandidateTriangleBarycentrics().x;
@@ -3631,12 +3653,6 @@ void comp_main()
                                                         if (_20114)
                                                         {
                                                             rq.CommitNonOpaqueTriangleHit();
-                                                            if (rq2_full)
-                                                            {
-                                                                // Nothing further can be recorded: the hit stands, so stop.
-                                                                rq.Abort();
-                                                                break;
-                                                            }
                                                         }
                                                     }
                                                     if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
@@ -3873,8 +3889,15 @@ void comp_main()
                                                                         rq.Abort();
                                                                         break;
                                                                     }
-                                                                    // The record budget is spent: the commit below ends the query (see walk 1).
-                                                                    bool rq5_full = _20348 >= _16854;
+                                                                    // The record budget is spent: end the walk with the state its own cap stop
+                                                                    // leaves (see walk 1), and commit nothing. This walk leaves no flag: the count at
+                                                                    // the cap is what the code after the exit reads.
+                                                                    if (_20348 >= _16854)
+                                                                    {
+                                                                        _20331 = _1013;
+                                                                        rq.Abort();
+                                                                        break;
+                                                                    }
                                                                     float _22092 = rq.CandidateTriangleRayT();
                                                                     uint _22093 = asuint(_22092);
                                                                     float _22113 = rq.CandidateTriangleBarycentrics().x;
@@ -4322,12 +4345,6 @@ void comp_main()
                                                                     if (_23130)
                                                                     {
                                                                         rq.CommitNonOpaqueTriangleHit();
-                                                                        if (rq5_full)
-                                                                        {
-                                                                            // Nothing further can be recorded: the hit stands, so stop.
-                                                                            rq.Abort();
-                                                                            break;
-                                                                        }
                                                                     }
                                                                 }
                                                                 if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
@@ -5836,8 +5853,14 @@ void comp_main()
                                                         rq.Abort();
                                                         break;
                                                     }
-                                                    // The record budget is spent: the commit below ends the query (see walk 1).
-                                                    bool rq3_full = _1203 >= _832;
+                                                    // The record budget is spent: end the walk with the state its own cap stop
+                                                    // leaves (see walk 1), and commit nothing.
+                                                    if (_1203 >= _832)
+                                                    {
+                                                        _1564 = 4294967295u;
+                                                        rq.Abort();
+                                                        break;
+                                                    }
                                                     float _2988 = rq.CandidateTriangleRayT();
                                                     uint _2989 = asuint(_2988);
                                                     float _3009 = rq.CandidateTriangleBarycentrics().x;
@@ -6294,12 +6317,6 @@ void comp_main()
                                                     if (_3893)
                                                     {
                                                         rq.CommitNonOpaqueTriangleHit();
-                                                        if (rq3_full)
-                                                        {
-                                                            // Nothing further can be recorded: the hit stands, so stop.
-                                                            rq.Abort();
-                                                            break;
-                                                        }
                                                     }
                                                 }
                                                 if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
@@ -7719,8 +7736,15 @@ void comp_main()
                                                             rq.Abort();
                                                             break;
                                                         }
-                                                        // The record budget is spent: the commit below ends the query (see walk 1).
-                                                        bool rq4_full = _5538 >= _5265;
+                                                        // The record budget is spent: end the walk with the state its own cap stop
+                                                        // leaves (see walk 1), and commit nothing. This walk leaves no flag: the count at
+                                                        // the cap is what the code after the exit reads.
+                                                        if (_5538 >= _5265)
+                                                        {
+                                                            _5521 = _1013;
+                                                            rq.Abort();
+                                                            break;
+                                                        }
                                                         float _7292 = rq.CandidateTriangleRayT();
                                                         uint _7293 = asuint(_7292);
                                                         float _7313 = rq.CandidateTriangleBarycentrics().x;
@@ -8299,12 +8323,6 @@ void comp_main()
                                                         if (_8350)
                                                         {
                                                             rq.CommitNonOpaqueTriangleHit();
-                                                            if (rq4_full)
-                                                            {
-                                                                // Nothing further can be recorded: the hit stands, so stop.
-                                                                rq.Abort();
-                                                                break;
-                                                            }
                                                         }
                                                     }
                                                     if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
@@ -8539,8 +8557,15 @@ void comp_main()
                                                                         rq.Abort();
                                                                         break;
                                                                     }
-                                                                    // The record budget is spent: the commit below ends the query (see walk 1).
-                                                                    bool rq6_full = _8585 >= _5265;
+                                                                    // The record budget is spent: end the walk with the state its own cap stop
+                                                                    // leaves (see walk 1), and commit nothing. This walk leaves no flag: the count at
+                                                                    // the cap is what the code after the exit reads.
+                                                                    if (_8585 >= _5265)
+                                                                    {
+                                                                        _8568 = _1013;
+                                                                        rq.Abort();
+                                                                        break;
+                                                                    }
                                                                     float _10327 = rq.CandidateTriangleRayT();
                                                                     uint _10328 = asuint(_10327);
                                                                     float _10348 = rq.CandidateTriangleBarycentrics().x;
@@ -8979,12 +9004,6 @@ void comp_main()
                                                                     if (_11210)
                                                                     {
                                                                         rq.CommitNonOpaqueTriangleHit();
-                                                                        if (rq6_full)
-                                                                        {
-                                                                            // Nothing further can be recorded: the hit stands, so stop.
-                                                                            rq.Abort();
-                                                                            break;
-                                                                        }
                                                                     }
                                                                 }
                                                                 if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
