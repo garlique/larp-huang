@@ -604,7 +604,24 @@ pub const SETTINGS: &[Setting] = &[
     untested("people_texture_limit", "People texture limit", "Highest texture quality of people.", 0x57c, Kind::I32, QUALITY, When::Now),
     untested("people_props_texture_limit", "People props texture limit", "Highest texture quality of people's props.", 0x580, Kind::I32, QUALITY, When::Now),
     untested("pom_quality", "Parallax occlusion quality", "Quality of parallax occlusion mapping.", 0x584, Kind::I32, QUALITY, When::Now),
-    untested("rt_directional_shadows", "Ray-traced sun shadows", "Ray-traced shadows of the sun.", 0x588, Kind::I32, QUALITY, When::Now),
+    // Do not raise this one. Measured 2026-12-09 on build b99f876b74d4a77f (RTX,
+    // Windows): at the title's own Low a character's hair casts a shadow and is
+    // shadowed by it; at Medium and at High the title stops casting see-through
+    // surfaces altogether - the hair casts nothing and shows no shadow, and the
+    // card mass reads as a flat translucent slab instead of shaded hair. Nothing
+    // in the layer is at fault: traced structures, instance masks, the shadow
+    // programs and the settings byte at +0x588 were all verified correct, and
+    // stock upstream loses the hair the same way, because its shipped profile
+    // raises this key. Leave it `default`, whatever else a profile raises.
+    untested(
+        "rt_directional_shadows",
+        "Ray-traced sun shadows",
+        "Ray-traced shadows of the sun. Above the title's own Low the title stops casting see-through surfaces: at Medium and at High a character's hair casts no shadow and takes none (measured on b99f876b74d4a77f).",
+        0x588,
+        Kind::I32,
+        QUALITY,
+        When::Now,
+    ),
     untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights.", 0x58c, Kind::I32, QUALITY, When::Now),
     untested("rt_lod_light_shadows", "Ray-traced distant lights", "Ray-traced shadows of distant lights.", 0x590, Kind::Bool, SWITCH, When::Now),
     untested("rt_dynamic_shadows", "Ray-traced moving shadows", "Ray-traced shadows of moving objects.", 0x591, Kind::Bool, SWITCH, When::Now),
