@@ -26,6 +26,15 @@ The bundled `series-s.cmd` and `series-x.cmd` launchers clear inherited `LARP_*`
 
 The Windows NVIDIA v1.3.0 launcher ignores both files. To override a variable on that version, set it after the cleanup block in `Larp\bin\launch.ps1` and reapply the edit after updating that script. Running `larp.exe run` directly inherits the shell environment.
 
+### Owned Add-ons (`owned_addons` in `options.ini`)
+
+`options.ini` carries one key that is neither a picture setting nor a budget: **`owned_addons`** — the store ids of the add-ons (durables) you bought on your own console account, separated by commas. `bin\launch.ps1` turns it into `LARP_OWNED`, XStore answers a licence question about a named add-on as owned and about every other id as not owned, and nothing is ever granted by pattern. Left empty, as a fresh install starts it, nothing is owned.
+
+To learn the ids your own copy asks for, play once and run `harvest-owned.ps1` in the `Larp\` folder: it lists every add-on id `logs\play.log` says the title asked about, each with the answer it got, and changes nothing. `\.\harvest-owned.ps1 -apply` writes the ids answered not-owned into `options.ini` and keeps `options.ini.bak` first. A package built by `tools\release.py` ships that script and refuses to pack an install that has lost the key, so a reinstall keeps the wiring; the ids come from the install it was packed from, so empty the line before publishing a package for someone else.
+
+> [!NOTE]
+> These are licence *answers*, nothing more: larp installs and mounts no package of its own, so an add-on's own files have to be in the title's folder already. An in-game **download** or **install** offered by an add-on's own screen cannot work here.
+
 ### Input, Mouse & DualSense
 | Variable | Values | Default | Description |
 |---|---|---|---|

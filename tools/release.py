@@ -166,7 +166,8 @@ VENDOR_FILES = ("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll")
 BIN_SCRIPTS = ("configure.ps1", "launch.ps1", "update-from-old-folder.ps1")
 INSTALL_BIN = VENDOR_FILES + BIN_SCRIPTS
 INSTALL_TOP = ("configure.cmd", "series-s.cmd", "series-x.cmd", "controls.example.ini",
-               "options.ini", "LICENSE.txt", "update-from-old-folder.cmd",
+               "options.ini", "harvest-owned.ps1", "OWNED-ADDONS.txt", "LICENSE.txt",
+               "update-from-old-folder.cmd",
                "2b-Optional-Defender-Exclusion-RunAsAdmin.bat")
 
 
@@ -176,6 +177,12 @@ def vendor_root(args):
         return None
     bin_ = v if os.path.basename(v).lower() == "bin" else os.path.join(v, "bin")
     return bin_ if all(os.path.isdir(os.path.join(bin_, d)) for d in VENDOR_DIRS) else None
+
+
+def read_text(path):
+    """A shipped script or ini as text, forgiving of the BOM PowerShell writes."""
+    with open(path, encoding="utf-8-sig") as f:
+        return f.read()
 
 
 def check_replacements():
@@ -206,6 +213,50 @@ def check_replacements():
             f"(one is {counted[0]}); a release is built without them, so run the release build again")
 
 
+def owned_addons(bin_):
+    """The add-on ids the install a package is built from names in options.ini.
+
+    They are the player's own, and a package carries them as it stands: `pack`
+    copies `options.ini` verbatim, so `series-x.cmd` sets `LARP_OWNED` to the same
+    ids on a machine that was just reinstalled, which is the whole point of naming
+    them here. BUILD.txt says it because a package whose entitlements are only
+    found by opening options.ini is a package someone publishes assuming it clean.
+    """
+    ini = os.path.join(os.path.normpath(os.path.join(bin_, "..")), "options.ini")
+    m = re.search(r"(?m)^\s*owned_addons\s*=\s*(.*)$", read_text(ini))
+    return [one.strip() for one in m.group(1).split(",") if one.strip()] if m else []
+
+
+def check_owned_addons(root, bin_):
+    """Stop a release whose package cannot carry the add-ons the player owns.
+
+    `LARP_OWNED` (`crates/larp-hle/src/modules/xstore.rs`) is the only answer a
+    durable licence gets offline, and a package is as good as the install it was
+    packed from: `options.ini` needs an `owned_addons` key and `bin\\launch.ps1`
+    needs to set the variable from it, after its own `LARP_*` cleanup block. An
+    install missing either leaves every add-on the title asks about answering
+    unowned, and nothing in the log says why: the store module never hears the
+    name. `harvest-owned.ps1` ships beside `options.ini` for the same reason, so
+    a fresh install can read its own ids out of one play log instead of losing
+    them. The ids are the player's own; see docs/environment-variables.md.
+    """
+    ini, launch = os.path.join(root, "options.ini"), os.path.join(bin_, "launch.ps1")
+    bad = []
+    m = re.search(r"(?m)^\s*owned_addons\s*=\s*(.*)$", read_text(ini))
+    if not m:
+        bad.append(f"{ini}: no owned_addons key")
+    elif m.group(1).strip():
+        # The ids are the player's own, and they ride along in the package.
+        print(f"release: packing the add-ons this install names: {m.group(1).strip()}")
+        print("release: empty that line in the install a public package is built from")
+    text = read_text(launch)
+    if "owned_addons" not in text or "LARP_OWNED" not in text:
+        bad.append(f"{launch}: never sets LARP_OWNED from owned_addons")
+    if bad:
+        die("; ".join(bad) + " - a release packed from this install would leave its "
+                             "player's owned add-ons answering unowned")
+
+
 def pack(args, release, exe, build_txt, readme_txt):
     out = os.path.abspath(os.path.join(ROOT, "..", f"larp-v{release}-windows-{'UPDATE' if args.update_only else 'FULL'}.zip"))
     bin_ = vendor_root(args)
@@ -231,6 +282,7 @@ def pack(args, release, exe, build_txt, readme_txt):
             gone += [f for f in BIN_SCRIPTS if not os.path.isfile(os.path.join(bin_, f))]
             if gone:
                 die(f"the install at {bin_} has no " + ", ".join(gone))
+            check_owned_addons(root, bin_)
             for f in INSTALL_TOP:
                 add(os.path.join(root, f), "Larp/" + f)
         add(exe, "Larp/bin/larp.exe")
@@ -311,6 +363,15 @@ def main():
         "Commits since the base",
     ]
     lines += [f"  {l}" for l in log]
+    bin_ = vendor_root(args)
+    if bin_ and owned_addons(bin_):
+        lines += [
+            "",
+            "Owned add-ons: the options.ini in here names these, and the launcher",
+            "  sets LARP_OWNED from it, so a reinstall starts with them owned.",
+        ]
+        lines += [f"    {one}" for one in owned_addons(bin_)]
+        lines += ["  See Larp\\OWNED-ADDONS.txt. Empty that line before publishing for anyone else."]
     lines += [
         "",
         "Install" if not args.update_only else "Install over an existing one",
