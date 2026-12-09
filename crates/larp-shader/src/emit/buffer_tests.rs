@@ -263,6 +263,7 @@ mod gpu {
                 threads,
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            postfx: Vec::new(),
         };
         if let Some(table_offset_dwords) = extra_uav {
             native.used.push(UsedResource { table_offset_dwords, ..native.used[0] });
@@ -1350,6 +1351,7 @@ mod gpu {
                 lds_bytes: 0,
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            postfx: Vec::new(),
         };
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
         let st = structure::structure(&p).expect("structure");
@@ -1482,6 +1484,7 @@ mod gpu {
             used: vec![used(0), used(8)],
             io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [32, 1, 1] }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            postfx: Vec::new(),
         };
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
         let st = structure::structure(&p).expect("structure");
@@ -1860,6 +1863,7 @@ mod gpu {
                             used: Vec::new(),
                             io: StageIo::Cs(ComputeIo { rsrc2: 0, threads: [threads, 1, 1] }),
                             code: Vec::new(),
+                            postfx: Vec::new(),
                         };
                         let gate13 = super::super::by_hash::tag13_gate(&program, host_wave32);
                         let own_hits = super::super::own_bits::FIND_HITS.get();

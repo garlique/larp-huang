@@ -385,6 +385,7 @@ mod tests {
                     threads: [1, 1, 1],
                 }),
                 code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+                postfx: Vec::new(),
             })
         }
 
@@ -819,6 +820,7 @@ mod tests {
                         threads: [64, 1, 1],
                     }),
                     code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+                    postfx: Vec::new(),
                 });
                 let pow2 = (vgprs - 1).next_power_of_two();
                 let m0_vals = [0u32, 1, vgprs - 3, vgprs - 2, vgprs - 1, pow2, u32::MAX];
@@ -889,6 +891,7 @@ mod tests {
                         threads: [64, 1, 1],
                     }),
                     code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+                    postfx: Vec::new(),
                 }
             };
 

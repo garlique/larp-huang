@@ -162,6 +162,12 @@ pub struct NativeProgram {
     pub io: StageIo,
     /// GFX10 machine code, as stored.
     pub code: Vec<u8>,
+    /// The words the `LARP_NO_*` picture switches write over that code, by their
+    /// byte offset (`crate::emit::postfx`): found in the program as stored, so a
+    /// switch that matches nothing writes nothing, and applied after the rules by
+    /// hash. `rules_for` digests the result, so only a program one changes takes a
+    /// cache key of its own, and only with its switch on.
+    pub postfx: Vec<(usize, u32)>,
 }
 
 impl NativeProgram {
@@ -173,6 +179,9 @@ impl NativeProgram {
     pub fn patched_code(&self) -> Vec<u8> {
         let mut code = self.code.clone();
         crate::emit::by_hash::replace_code(&mut code);
+        for &(at, word) in &self.postfx {
+            code[at..at + 4].copy_from_slice(&word.to_le_bytes());
+        }
         if let StageIo::Ps { patches, .. } = &self.io {
             for p in patches {
                 let at = p.offset as usize * 4;
@@ -601,6 +610,7 @@ fn programs(fssm: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
             used,
             io,
             code: code.to_vec(),
+            postfx: Vec::new(),
         });
     }
     Ok(out)

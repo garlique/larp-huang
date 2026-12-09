@@ -56,13 +56,39 @@ pub(crate) const CODE: &[Code] = include!("by_hash/code.rs");
 /// of the program in [`CODE`]: see the comment of the first.
 const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
 
+/// `LARP_NO_VIGNETTE=1`: entries of [`CODE`]'s kind that leave out the title's vignette (the
+/// test of its strength, in the twelve builds of the final composite). Together with
+/// `emit::postfx`'s guard of the radial edge colour.
+const NO_VIGNETTE: &[Code] = include!("by_hash/no_vignette.rs");
+
+/// `LARP_NO_SCREEN_GRADIENT=1`: entries of [`CODE`]'s kind for the six builds of the composite
+/// that also carry a displacement map, whose gradient shape the finder in `emit::postfx` does
+/// not match; the four it does match are left to that. Alongside [`NO_VIGNETTE`].
+const NO_SCREEN_GRADIENT_DM: &[Code] = include!("by_hash/no_screen_gradient_dm.rs");
+
+/// `LARP_NO_LENS_FLARE=1`: entries of [`CODE`]'s kind that leave out the title's lens flares
+/// (the ghosts' element counts and the star-streak masks read 0). Alongside [`NO_VIGNETTE`].
+const NO_LENS_FLARE: &[Code] = include!("by_hash/no_lens_flare.rs");
+
+fn no_lens_flare() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_NO_LENS_FLARE").is_some_and(|v| v == "1"))
+}
+
 const S_NOP: u32 = 0xBF80_0000;
 
 /// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
 /// order: a program may have several, each a stretch of its own.
 fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
     let (len, fnv) = (code.len(), code_key(code));
+    let asked = super::postfx::asked();
+    let opt_in = [
+        (asked.vignette || super::postfx::vignette_tint_only(), NO_VIGNETTE),
+        (asked.gradient, NO_SCREEN_GRADIENT_DM),
+        (no_lens_flare(), NO_LENS_FLARE),
+    ];
     CODE.iter()
+        .chain(opt_in.into_iter().filter(|&(on, _)| on).flat_map(|(_, entries)| entries))
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| r.len == len && r.fnv == fnv)
 }
@@ -810,6 +836,7 @@ mod tests {
             used: Vec::new(),
             io: crate::native::StageIo::Cs(crate::native::ComputeIo { rsrc2: 0, threads }),
             code: 0xBF81_0000u32.to_le_bytes().to_vec(),
+            postfx: Vec::new(),
         }
     }
 
