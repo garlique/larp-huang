@@ -778,12 +778,30 @@ struct Scratch {
     words: Vec<u32>,
     starts: Vec<Placed>,
     selected: Vec<u32>,
+    /// [`State::stage_lists`]: of one table, the entries named by their
+    /// bytes' place that the stage reads, each with the kind the layout
+    /// names it as.
+    viewed: Vec<(u32, ResourceType)>,
+    /// [`State::stage_lists`]: the kind of each twin's entry, none where the
+    /// layout names no entry there.
+    kinds: Vec<Option<ResourceType>>,
 }
 
 impl Scratch {
     fn clear(&mut self) {
         use crate::host::Reuse;
-        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected } = self;
+        let Scratch {
+            values,
+            made,
+            addresses,
+            constants,
+            rtvs,
+            words,
+            starts,
+            selected,
+            viewed,
+            kinds,
+        } = self;
         values.reuse();
         made.reuse();
         addresses.reuse();
@@ -792,6 +810,8 @@ impl Scratch {
         words.reuse();
         starts.reuse();
         selected.reuse();
+        viewed.reuse();
+        kinds.reuse();
     }
 }
 
@@ -1649,12 +1669,52 @@ pub(crate) fn input_report(frames: f64) {
         n(1)
     );
 }
+/// `LARP_HEAP_SWEEP=0`: leave the heap's buffer slots that no event named
+/// unexamined, in a diagnostics build.
+///
+/// The sweep is a validator, not the work: it looks at a `SWEEP_PASSES`th of
+/// the heap's slots at every pass to report whether the events that name slots
+/// missed one (`HEAP_SWEEP_FOUND`), and brings what it finds up to date exactly
+/// as a named slot is. In one run that was most of what a pass looked at, 5,216
+/// of its 5,993 slots every frame, and it has found nothing there or in 45
+/// reports of another run - so a frame time read from a diagnostics build is
+/// the validator's as much as the pass's. Off, the pass keeps the slots the
+/// events named and nothing checks them, and the report line says so. On, as it
+/// is by default: the check exists to be run.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn heap_sweep_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        // Unset means on, the one thing `switch::on` reads the other way; set
+        // to anything at all, it reads as every switch does - `0`, `off`,
+        // `false`, `no` and an empty value off, `1`, `on`, `true`, `yes` on,
+        // and an unknown value on with the warning `switch::on` gives.
+        let off = std::env::var_os("LARP_HEAP_SWEEP").is_some()
+            && !larp_core::switch::on("LARP_HEAP_SWEEP");
+        if off {
+            tracing::warn!(
+                "heap buffer views: the diagnostics sweep is off (LARP_HEAP_SWEEP=0); the pass reports \
+                 what the events named, and nothing checks those events"
+            );
+        }
+        !off
+    })
+}
+
 /// Passes over the view heap's buffer views for shaders that pick them by
 /// index ([`State::heap_buffers`]), and the microseconds they took.
 pub(crate) static HEAP_BUFFER_PASSES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static HEAP_BUFFER_MICROS: AtomicU64 = AtomicU64::new(0);
 /// Buffer views the pass looked at, and the host copies it refreshed.
 pub(crate) static HEAP_PASS_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Times a frame an unwatched copy's whole-buffer refresh was skipped because
+/// the same copy had already had one in that frame ([`State::heap_buffers`]).
+///
+/// Expected 0 for the reason given there: with one pass per frame over one
+/// heap, and a copy one entry of that pass, no copy is met twice in a frame.
+/// A non-zero count says the gate is doing real work and must stay; a long
+/// run of 0 says it is not, and it can go with the map it keeps.
+pub(crate) static HEAP_WHOLE_SUPPRESSED: AtomicU64 = AtomicU64::new(0);
 /// Of the views looked at, by what named them: the slot was written; a
 /// release ended its view; the host copies of its memory changed; a pass
 /// over every slot (a heap's first, or after more releases or changes than
@@ -3955,7 +4015,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let named = slots.len();
         #[cfg(feature = "diagnostics")]
-        if !all {
+        if heap_sweep_on() && !all {
             let share = host.buffer_slot_count().div_ceil(SWEEP_PASSES);
             let swept = host.buffer_slots_from(picks.cursor, share);
             picks.cursor = match swept.last() {
@@ -4088,9 +4148,32 @@ impl State {
                 // (`shadow::let_go_idle`) has never been refreshed.
                 let key = shadow.id() as usize;
                 // At most one whole refresh of it a frame.
+                //
+                // Whether this ever fires is not obvious and was guessed at
+                // once already, so it is counted ([`HEAP_WHOLE_SUPPRESSED`],
+                // on the frame line's heap-views report). Three things would
+                // make it dead code, and each is a fact about this function
+                // rather than a law, so none of them is a reason to remove
+                // the gate without the count behind it:
+                // - `FRAME` below is one static for the process, so at most
+                //   one pass runs per value of `frame` - and the pass that
+                //   runs is whichever view heap asked first, the others
+                //   waiting for a later frame;
+                // - one pass covers one heap (`heap` above, `picks` keyed by
+                //   it), so no copy is reached through two heaps in one pass;
+                // - `spans` is built from `picks.spans`, keyed by the copy's
+                //   address, so a copy is one entry of it.
+                //
+                // All three hold today. `EVERY` is 1 and the dedup is keyed
+                // by `shadow.id()` across heaps, so if the pass were ever run
+                // per heap, or per list, or `spans` ever held a copy twice, a
+                // copy's whole buffer would be refreshed once for each.
                 const EVERY: u64 = 1;
                 match whole.get(&key) {
-                    Some(&last) if frame < last + EVERY => continue,
+                    Some(&last) if frame < last + EVERY => {
+                        HEAP_WHOLE_SUPPRESSED.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
                     _ => {
                         whole.insert(key, frame);
                     }
@@ -5279,13 +5362,17 @@ impl State {
         let mut words = std::mem::take(&mut self.scratch.words);
         let mut starts = std::mem::take(&mut self.scratch.starts);
         let mut selected = std::mem::take(&mut self.scratch.selected);
+        let mut viewed = std::mem::take(&mut self.scratch.viewed);
+        let mut kinds = std::mem::take(&mut self.scratch.kinds);
         words.clear();
         starts.clear();
-        let lists = (&mut words, &mut starts, &mut selected);
+        let lists = (&mut words, &mut starts, &mut selected, &mut viewed, &mut kinds);
         let handle = self.stage_lists(list, t, plan, compute, made, lists);
         self.scratch.words = words;
         self.scratch.starts = starts;
         self.scratch.selected = selected;
+        self.scratch.viewed = viewed;
+        self.scratch.kinds = kinds;
         #[cfg(feature = "diagnostics")]
         if handle.is_none() {
             drawstat::add(drawstat::LIST_DROPPED, 1);
@@ -5295,7 +5382,11 @@ impl State {
 
     /// [`State::table_lists`], with the bind's vectors: the words of the
     /// stage's own lists, where it reads each table's list, the entries a
-    /// table selects.
+    /// table selects, the entries named by their bytes' place and the kind of
+    /// each twin's entry. All five are the bind's own scratch, taken for the
+    /// call and put back by `table_lists`: this holds the stage's list while
+    /// it walks what a table is built from, so a vector made here would be
+    /// allocated at every table of every draw.
     ///
     /// A table's list is built at the first bind that reads it and found at
     /// later ones ([`State::stand`]). The stage reads it as it is, unless it
@@ -5316,7 +5407,13 @@ impl State {
         plan: &crate::pipeline::host::Plan,
         compute: bool,
         made: &mut Vec<(u8, u32)>,
-        (words, starts, selected): (&mut Vec<u32>, &mut Vec<Placed>, &mut Vec<u32>),
+        (words, starts, selected, viewed, kinds): (
+            &mut Vec<u32>,
+            &mut Vec<Placed>,
+            &mut Vec<u32>,
+            &mut Vec<(u32, ResourceType)>,
+            &mut Vec<Option<ResourceType>>,
+        ),
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
@@ -5431,15 +5528,15 @@ impl State {
             // The entries named by their bytes' place that the stage reads
             // and whose word its program takes as a slot alone
             // (`slot_views`): each with the class the layout names it as.
-            let viewed: Vec<(u32, ResourceType)> = built
+            viewed.clear();
+            viewed.extend(built
                 .bytes
                 .iter()
                 .filter(|&&k| {
                     let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
                     (table_plan.every_slot || slot) && reads.has(u32::from(k))
                 })
-                .filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
-                .collect();
+                .filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?)))));
             if twins.is_empty() && viewed.is_empty() && reach as usize <= len {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
             } else {
@@ -5459,14 +5556,14 @@ impl State {
                 // entry as. A place the layout does not name has no twin:
                 // the title wrote no record there, and it reads the null
                 // slot as in the table's list.
-                let kinds: Vec<Option<ResourceType>> = twins
+                kinds.clear();
+                kinds.extend(twins
                     .iter()
-                    .map(|(k, ..)| built.entries.iter().find(|&&e| e & crate::tablefill::INDEX == *k).map(|&e| entry_kind(e)))
-                    .collect();
+                    .map(|(k, ..)| built.entries.iter().find(|&&e| e & crate::tablefill::INDEX == *k).map(|&e| entry_kind(e))));
                 if !twins.is_empty() {
                     crate::halves::add(crate::halves::N::Fresh, 1);
                 }
-                for ((k, view, twin), kind) in twins.iter().zip(kinds) {
+                for ((k, view, twin), kind) in twins.iter().zip(kinds.iter().copied()) {
                     let Some(kind) = kind else {
                         continue;
                     };
@@ -5478,7 +5575,7 @@ impl State {
                 if table_plan.every_slot {
                     crate::tablefill::add(crate::tablefill::N::ByteViewsEvery, viewed.len() as u64);
                 }
-                for (k, kind) in viewed {
+                for &(k, kind) in viewed.iter() {
                     let word = self.view_entry(list, host, heap_key, table + u64::from(k) * 32, kind)?;
                     if let Some(w) = words.get_mut(start + k as usize) {
                         *w = word;
@@ -8118,5 +8215,66 @@ mod hud_scissors_reuse_tests {
         map_hud_scissors_into(&mut output, &[], viewport);
         assert!(output.is_empty());
         assert_eq!(output.capacity(), capacity);
+    }
+}
+
+/// `LARP_HEAP_SWEEP` read by the words the switch takes. Read once per
+/// process, so each value is tried in a process of its own, as
+/// `host::timing_switch_tests` does for `LARP_GPU_TIMING`.
+#[cfg(all(test, feature = "diagnostics"))]
+mod heap_sweep_switch_tests {
+    /// What a process started by [`child`] expects the switch to read as.
+    const EXPECT: &str = "LARP_HEAP_SWEEP_TEST_EXPECT";
+    /// This test, as `--exact` names it: the process started again runs only it.
+    const THIS: &str = "draw::heap_sweep_switch_tests::off_words_turn_the_sweep_off";
+
+    /// Starts this test binary again for this test with `LARP_HEAP_SWEEP` set
+    /// to `value`, and says what it printed if it did not pass.
+    fn child(value: &str, expect: &str) -> Result<(), String> {
+        let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+            .args(["--exact", THIS, "--test-threads=1"])
+            .env(EXPECT, expect)
+            .env("LARP_HEAP_SWEEP", value)
+            .output()
+            .expect("the test binary started again");
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if out.status.success() && said.contains("1 passed;") {
+            Ok(())
+        } else {
+            Err(said)
+        }
+    }
+
+    /// Unset and the on words keep the validator; `0`, `off`, `false`, `no`
+    /// and an empty value turn it off.
+    #[test]
+    fn off_words_turn_the_sweep_off() {
+        match std::env::var(EXPECT).as_deref() {
+            Ok("on") => assert!(super::heap_sweep_on(), "LARP_HEAP_SWEEP"),
+            Ok("off") => assert!(!super::heap_sweep_on(), "LARP_HEAP_SWEEP"),
+            Ok(other) => panic!("{EXPECT} is {other:?}"),
+            Err(_) => {
+                for value in ["1", "on", "true", "yes"] {
+                    child(value, "on")
+                        .unwrap_or_else(|said| panic!("{value:?} did not read as on:\n{said}"));
+                }
+                for value in ["0", "off", "false", "no", ""] {
+                    child(value, "off")
+                        .unwrap_or_else(|said| panic!("{value:?} did not read as off:\n{said}"));
+                }
+                // And the default, unset, is on: the check exists to be run.
+                let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+                    .args(["--exact", THIS, "--test-threads=1"])
+                    .env(EXPECT, "on")
+                    .env_remove("LARP_HEAP_SWEEP")
+                    .output()
+                    .expect("the test binary started again");
+                assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            }
+        }
     }
 }
