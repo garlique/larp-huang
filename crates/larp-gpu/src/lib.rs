@@ -29,6 +29,8 @@ mod made;
 mod heaps;
 mod sparse;
 pub mod cardmem;
+/// The driver's mapped shader-cache views, kept out of our working set.
+pub mod drivercache;
 mod hostmem;
 mod poolheap;
 mod ownedslab;

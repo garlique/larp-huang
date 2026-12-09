@@ -3229,6 +3229,9 @@ fn create() -> windows::core::Result<Host> {
         }
         say_card(adapter.as_ref());
         tracing::info!("host device: D3D12 device made");
+        // NVIDIA maps its whole disk shader cache into us, and those shared file
+        // pages sit in the working set while Windows pages our own memory out.
+        crate::drivercache::second();
         Ok(Host {
             device,
             queues: [queue, compute],
