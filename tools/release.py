@@ -227,6 +227,19 @@ def owned_addons(bin_):
     return [one.strip() for one in m.group(1).split(",") if one.strip()] if m else []
 
 
+# What this fork asks for by itself, where upstream asks for nothing. A package
+# that changes the picture or the world by default has to say so on the paper that
+# ships with it: BUILD.txt is what somebody reads when the game "looks wrong" on a
+# friend's PC, and a default that lives only in a commit message never gets read
+# twice. Each line names the switch that turns it back off.
+FORK_DEFAULTS = [
+    "the title's vignette is left out; LARP_NO_VIGNETTE=0 or off puts it back,",
+    "  or =tint for the darkening alone (2f742cd)",
+    "the weather, stuck by a forced-weather lock in retail 1.0.2.1, is released;",
+    "  LARP_WEATHER_FIX=0, off, false or no leaves it as the title has it (2fc564e)",
+]
+
+
 def check_owned_addons(root, bin_):
     """Stop a release whose package cannot carry the add-ons the player owns.
 
@@ -363,6 +376,8 @@ def main():
         "Commits since the base",
     ]
     lines += [f"  {l}" for l in log]
+    lines += ["", "Fork defaults that differ from upstream (both opt-out, both in the docs)"]
+    lines += ["  " + one for one in FORK_DEFAULTS]
     bin_ = vendor_root(args)
     if bin_ and owned_addons(bin_):
         lines += [
