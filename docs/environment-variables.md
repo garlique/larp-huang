@@ -109,6 +109,7 @@ To learn the ids your own copy asks for, play once and run `harvest-owned.ps1` i
 | `LARP_PERF_OVERLAY` | `mini` or `small` (small panel); `1`, `medium` or any other value (medium panel); `0`, `off` or blank (no panel) | off | Shows the performance panel (frame rate/time and the layer's counters) from the start; `F9` toggles it in game. Case and surrounding spaces are ignored. Set, it fixes the `F10` menu's start panel row. |
 | `LARP_STRETCH` | `0`, `1` | `0` (off) | `1` stretches the picture to the window instead of keeping its aspect with black letter/pillar-box bars on non-16:9 windows. |
 
+| `LARP_VRS` | `1`, `on`, `true` | unset (the title's shading-rate calls are dropped) | Answers the console's `RSSetShadingRate` and `RSSetShadingRateImage` on a host with variable rate shading **tier 2**: the base rate and the two combiners go through as the title set them, 4x rates clamp to 2x where the host offers no additional rates, and a rate image of the console's 8x8 tiles is downsampled to the host's tiles (16x16 on NVIDIA) keeping the **finest** rate of each block, so no region is shaded coarser than the title asked. A card without tier 2 says so in the log and the calls stay dropped, which is what every build did before. From DropItLikeItsHot/larp-dilih (GPL-3.0-or-later). |
 ### Audio
 | Variable | Values | Default | Description |
 |---|---|---|---|

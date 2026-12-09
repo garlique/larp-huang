@@ -31,6 +31,8 @@ mod sparse;
 pub mod cardmem;
 /// The driver's mapped shader-cache views, kept out of our working set.
 pub mod drivercache;
+/// Variable rate shading: the console's shading-rate calls on a host that has them.
+mod vrs;
 mod hostmem;
 mod poolheap;
 mod ownedslab;
