@@ -234,10 +234,16 @@ def pack(args, release, exe, build_txt, readme_txt):
             for f in INSTALL_TOP:
                 add(os.path.join(root, f), "Larp/" + f)
         add(exe, "Larp/bin/larp.exe")
-        for f in sorted(os.listdir(shader)):
-            p = os.path.join(shader, f)
-            if os.path.isfile(p):
-                add(p, "Larp/bin/shader-replace/" + f)
+        # The whole tree, not just its top level: `heap-2097152/` and `nvidia-od/`
+        # carry variants the layer needs, and a package without them silently puts
+        # every install on the 1,000,000-slot heap ("if any installed replacement
+        # lacks a usable wide variant", shaders/replace/README.md).
+        for root, dirs, files in os.walk(shader):
+            dirs.sort()
+            for f in sorted(files):
+                p = os.path.join(root, f)
+                rel = os.path.relpath(p, shader).replace(os.sep, "/")
+                add(p, "Larp/bin/shader-replace/" + rel)
         if bin_:
             for d in VENDOR_DIRS:
                 for f in sorted(os.listdir(os.path.join(bin_, d))):
