@@ -46,17 +46,6 @@
 //   at most as many candidates as node visits (the console's count, a scalar, even counts the
 //   wave's passes). So the host's stop never ends a ray the console would not have ended; it may
 //   let one go on that the console would have ended;
-//   - sites 1 to 6 end a second time, before the body, where the ray's record budget is
-//     spent (_12686 and _1203 with _832, _17129 and _20348 with _16854, _5538 and _8585 with
-//     _5265). The console's walk has no such stop: it goes on committing candidates to the cap,
-//     and a per-lane query pays a Proceed() for each, which is the 33 ms of a screen full of
-//     glass. The host ends it instead with the state its cap stop leaves, and commits nothing:
-//     the flag (_13053, _1564) all ones at sites 1 and 3, and the pass count at the cap
-//     (_17110, _20331, _5521, _8568 = _1013) at sites 2, 5, 4 and 6, which is what the code
-//     after those exits compares with the cap (0x7390, 0x89E4). A candidate past the budget has
-//     no tested alpha (the body's `_12686 < _832` branch is what tests it), so committing one
-//     makes the ray answer with an untested surface instead of the hair the records hold: see
-//     README "Three rules a walk has to keep";
 // - the title memory by address (t254, t255, u253), which only the walks and the reads above
 //   used, is not bound.
 // - each view table's slot is read once: the 30 dwords of the table lists (t252) the code reads, 99
@@ -1069,20 +1058,6 @@ void comp_main()
                                                     // count) the cap flag is all ones and the query ends.
                                                     _12681 += 1u;
                                                     if (_1013 <= _12681)
-                                                    {
-                                                        _13053 = 4294967295u;
-                                                        rq.Abort();
-                                                        break;
-                                                    }
-                                                    // The walk's record budget for this ray is spent: no later candidate can add a
-                                                    // record. So end the query where the title's own stop ends a walk, and leave what
-                                                    // that stop leaves: the state the code after the exit reads as "the walk ran out",
-                                                    // and no commit of the candidate in hand, which the walk never tested. Committing
-                                                    // that candidate instead is what 71dcc2c did, and the code after the exit took its
-                                                    // T and its pointers for the records' own: a ray whose budget went off the first
-                                                    // panes and the hair behind them answered with an untested surface from deeper
-                                                    // down, and the hair lost its hit, and with it its shadow.
-                                                    if (_12686 >= _832)
                                                     {
                                                         _13053 = 4294967295u;
                                                         rq.Abort();
@@ -2982,15 +2957,6 @@ void comp_main()
                                                             rq.Abort();
                                                             break;
                                                         }
-                                                        // The record budget is spent: end the walk with the state its own cap stop
-                                                        // leaves (see walk 1), and commit nothing. This walk leaves no flag: the count at
-                                                        // the cap is what the code after the exit reads.
-                                                        if (_17129 >= _16854)
-                                                        {
-                                                            _17110 = _1013;
-                                                            rq.Abort();
-                                                            break;
-                                                        }
                                                         float _18883 = rq.CandidateTriangleRayT();
                                                         uint _18884 = asuint(_18883);
                                                         float _18904 = rq.CandidateTriangleBarycentrics().x;
@@ -3852,15 +3818,6 @@ void comp_main()
                                                                     _20331 += 1u;
                                                                     if (!(_1013 > _20331))
                                                                     {
-                                                                        rq.Abort();
-                                                                        break;
-                                                                    }
-                                                                    // The record budget is spent: end the walk with the state its own cap stop
-                                                                    // leaves (see walk 1), and commit nothing. This walk leaves no flag: the count at
-                                                                    // the cap is what the code after the exit reads.
-                                                                    if (_20348 >= _16854)
-                                                                    {
-                                                                        _20331 = _1013;
                                                                         rq.Abort();
                                                                         break;
                                                                     }
@@ -5802,14 +5759,6 @@ void comp_main()
                                                         rq.Abort();
                                                         break;
                                                     }
-                                                    // The record budget is spent: end the walk with the state its own cap stop
-                                                    // leaves (see walk 1), and commit nothing.
-                                                    if (_1203 >= _832)
-                                                    {
-                                                        _1564 = 4294967295u;
-                                                        rq.Abort();
-                                                        break;
-                                                    }
                                                     float _2988 = rq.CandidateTriangleRayT();
                                                     uint _2989 = asuint(_2988);
                                                     float _3009 = rq.CandidateTriangleBarycentrics().x;
@@ -7668,15 +7617,6 @@ void comp_main()
                                                             rq.Abort();
                                                             break;
                                                         }
-                                                        // The record budget is spent: end the walk with the state its own cap stop
-                                                        // leaves (see walk 1), and commit nothing. This walk leaves no flag: the count at
-                                                        // the cap is what the code after the exit reads.
-                                                        if (_5538 >= _5265)
-                                                        {
-                                                            _5521 = _1013;
-                                                            rq.Abort();
-                                                            break;
-                                                        }
                                                         float _7292 = rq.CandidateTriangleRayT();
                                                         uint _7293 = asuint(_7292);
                                                         float _7313 = rq.CandidateTriangleBarycentrics().x;
@@ -8469,15 +8409,6 @@ void comp_main()
                                                                     _8568 += 1u;
                                                                     if (!(_1013 > _8568))
                                                                     {
-                                                                        rq.Abort();
-                                                                        break;
-                                                                    }
-                                                                    // The record budget is spent: end the walk with the state its own cap stop
-                                                                    // leaves (see walk 1), and commit nothing. This walk leaves no flag: the count at
-                                                                    // the cap is what the code after the exit reads.
-                                                                    if (_8585 >= _5265)
-                                                                    {
-                                                                        _8568 = _1013;
                                                                         rq.Abort();
                                                                         break;
                                                                     }
