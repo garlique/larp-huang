@@ -15135,8 +15135,11 @@ impl Meter {
             }
             tracing::debug!(
                 "heap buffer views picked by index per frame: {picked:.1} passes, {picked_ms:.1} ms, {picked_views:.0} \
-                 buffer views looked at, {picked_copies:.0} host copies refreshed; texture slots written so far: {placed} \
-                 placed, {objects} of objects; buffer views left null as the host would refuse them, so far: {refused}",
+                 buffer views looked at, {picked_copies:.0} host copies refreshed; whole-buffer refreshes skipped as one \
+                 done already in the frame: {suppressed:.2} a frame (expected 0, see `State::heap_buffers`); texture \
+                 slots written so far: {placed} placed, {objects} of objects; buffer views left null as the host would \
+                 refuse them, so far: {refused}",
+                suppressed = crate::draw::HEAP_WHOLE_SUPPRESSED.swap(0, Ordering::Relaxed) as f64 / line_frames,
                 placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
                 objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed),
                 refused = crate::descriptor::host::REFUSED_VIEWS.load(Ordering::Relaxed),

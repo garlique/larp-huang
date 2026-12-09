@@ -1655,6 +1655,14 @@ pub(crate) static HEAP_BUFFER_PASSES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static HEAP_BUFFER_MICROS: AtomicU64 = AtomicU64::new(0);
 /// Buffer views the pass looked at, and the host copies it refreshed.
 pub(crate) static HEAP_PASS_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Times a frame an unwatched copy's whole-buffer refresh was skipped because
+/// the same copy had already had one in that frame ([`State::heap_buffers`]).
+///
+/// Expected 0 for the reason given there: with one pass per frame over one
+/// heap, and a copy one entry of that pass, no copy is met twice in a frame.
+/// A non-zero count says the gate is doing real work and must stay; a long
+/// run of 0 says it is not, and it can go with the map it keeps.
+pub(crate) static HEAP_WHOLE_SUPPRESSED: AtomicU64 = AtomicU64::new(0);
 /// Of the views looked at, by what named them: the slot was written; a
 /// release ended its view; the host copies of its memory changed; a pass
 /// over every slot (a heap's first, or after more releases or changes than
@@ -4088,9 +4096,32 @@ impl State {
                 // (`shadow::let_go_idle`) has never been refreshed.
                 let key = shadow.id() as usize;
                 // At most one whole refresh of it a frame.
+                //
+                // Whether this ever fires is not obvious and was guessed at
+                // once already, so it is counted ([`HEAP_WHOLE_SUPPRESSED`],
+                // on the frame line's heap-views report). Three things would
+                // make it dead code, and each is a fact about this function
+                // rather than a law, so none of them is a reason to remove
+                // the gate without the count behind it:
+                // - `FRAME` below is one static for the process, so at most
+                //   one pass runs per value of `frame` - and the pass that
+                //   runs is whichever view heap asked first, the others
+                //   waiting for a later frame;
+                // - one pass covers one heap (`heap` above, `picks` keyed by
+                //   it), so no copy is reached through two heaps in one pass;
+                // - `spans` is built from `picks.spans`, keyed by the copy's
+                //   address, so a copy is one entry of it.
+                //
+                // All three hold today. `EVERY` is 1 and the dedup is keyed
+                // by `shadow.id()` across heaps, so if the pass were ever run
+                // per heap, or per list, or `spans` ever held a copy twice, a
+                // copy's whole buffer would be refreshed once for each.
                 const EVERY: u64 = 1;
                 match whole.get(&key) {
-                    Some(&last) if frame < last + EVERY => continue,
+                    Some(&last) if frame < last + EVERY => {
+                        HEAP_WHOLE_SUPPRESSED.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
                     _ => {
                         whole.insert(key, frame);
                     }
