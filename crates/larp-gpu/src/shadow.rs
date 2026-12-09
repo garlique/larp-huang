@@ -3429,12 +3429,12 @@ static OPENED: AtomicU64 = AtomicU64::new(0);
 /// thread until its next ask no answer meets ([`found`]): at most [`KEPT`]
 /// copies, with a thread that asks no more.
 ///
-/// Why the span answers alike ([`holding_span`]): the buffer that holds an
-/// ask is the first, going down from the ask's address among the buffers
-/// that start at or below it, that ends at or past the ask's end. From
-/// `from` to `until` the buffers that start at or below the address are the
-/// same ones in the same order, and those passed over before the holder end
-/// at or below `from`, so they hold no ask that begins there.
+/// Why the span answers alike ([`holding_span`] and [`span_until`]): the
+/// buffer that holds an ask is the first, going down from the ask's address
+/// among the buffers that start at or below it, that ends at or past the
+/// ask's end. From `from` to `until` the buffers that start at or below the
+/// address are the same ones in the same order, and those passed over before
+/// the holder end at or below `from`, so they hold no ask that begins there.
 struct Kept {
     opened: u64,
     from: u64,
@@ -4173,26 +4173,33 @@ fn heap_buffer(map: &Buffers, key: (u64, usize)) -> Option<(u64, u64)> {
         .min_by_key(|&(start, end)| (start, std::cmp::Reverse(end)))
 }
 
-/// [`holding`], with the span of addresses whose asks ending at or below
-/// the holder's end find the same holder while the table is as it is
-/// ([`Kept`]): from the start of the first buffer at or below `address`, or
-/// the furthest end of the buffers passed over if that is higher, up to the
-/// start of the next buffer above `address`.
-fn holding_span(map: &Buffers, address: u64, end: u64) -> Option<((u64, usize), u64, u64)> {
+/// [`holding`], with the start of the span of addresses whose asks ending
+/// at or below the holder's end find the same holder while the table is as
+/// it is ([`Kept`]): the start of the first buffer at or below `address`, or
+/// the furthest end of the buffers passed over if that is higher. The other
+/// end is [`span_until`], which is a second walk of the table and wanted
+/// only by the one caller that keeps the answer.
+fn holding_span(map: &Buffers, address: u64, end: u64) -> Option<((u64, usize), u64)> {
     let mut from = None;
     let mut passed = 0;
     for (k, e) in map.range(..=(address, usize::MAX)).rev().take(64) {
         let from = *from.get_or_insert(k.0);
         if e.end >= end {
-            let until = map
-                .range((std::ops::Bound::Excluded((address, usize::MAX)), std::ops::Bound::Unbounded))
-                .next()
-                .map_or(u64::MAX, |(k, _)| k.0);
-            return Some((*k, from.max(passed), until));
+            return Some((*k, from.max(passed)));
         }
         passed = passed.max(e.end);
     }
     None
+}
+
+/// The end of [`holding_span`]'s span: the start of the next buffer above
+/// `address`, or the whole address space if there is none. This is a second
+/// descent of the table, so it is taken only where a [`Kept`] answer is
+/// written; it must be read with the same guard the span was found under.
+fn span_until(map: &Buffers, address: u64) -> u64 {
+    map.range((std::ops::Bound::Excluded((address, usize::MAX)), std::ops::Bound::Unbounded))
+        .next()
+        .map_or(u64::MAX, |(k, _)| k.0)
 }
 
 /// The bytes from `base` a buffer view described as `[base, base + width)`
@@ -4479,7 +4486,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
         // to make is decided there.
         let (key, seen, plan) = {
             let map = buffers();
-            let Some((key, from, until)) = holding_span(&map, address, end) else {
+            let Some((key, from)) = holding_span(&map, address, end) else {
                 return missed(map, address, end, len);
             };
             let entry = &map[&key];
@@ -4493,7 +4500,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                     keep(Kept {
                         opened: OPENED.load(Ordering::Acquire),
                         from,
-                        until,
+                        until: span_until(&map, address),
                         end: entry.end,
                         copy: std::rc::Rc::new(shadow.clone()),
                     });
@@ -5222,5 +5229,112 @@ mod grid_start_tests {
     #[test]
     fn no_element_no_grid() {
         assert_eq!(grid_start(100, 0, LEAD), None);
+    }
+}
+
+/// `holding_span`'s span and the half of it that `span_until` now supplies
+/// only where a `Kept` answer is written: the same values the single function
+/// returned before, and the same boundaries.
+#[cfg(test)]
+mod span_tests {
+    use super::*;
+
+    fn entry(end: u64) -> Entry {
+        Entry { end, shadow: None, taken: false, upload: false, object: None }
+    }
+
+    /// Registrations by (start, resource), as [`BUFFERS`] holds them.
+    fn table(registrations: &[(u64, usize, u64)]) -> Buffers {
+        registrations
+            .iter()
+            .map(|&(start, resource, end)| ((start, resource), entry(end)))
+            .collect()
+    }
+
+    /// The end of a kept span is the start of the next registration above the
+    /// address, or the whole address space when there is none.
+    #[test]
+    fn span_until_is_the_next_registration_start_or_the_top() {
+        let map =
+            table(&[(0x1_0000, 1, 0x2_0000), (0x4_0000, 2, 0x5_0000), (0x8_0000, 3, 0x9_0000)]);
+        for (address, want) in [
+            (0, 0x1_0000),
+            (0x1_0000, 0x4_0000),
+            (0x2_5000, 0x4_0000),
+            (0x4_0000, 0x8_0000),
+            (0x7_ffff, 0x8_0000),
+            (0x8_0000, u64::MAX),
+            (0xff_0000, u64::MAX),
+        ] {
+            assert_eq!(span_until(&map, address), want, "address {address:#x}");
+        }
+    }
+
+    /// Registrations sharing a start are all at or below the probe: the span
+    /// ends at the next start strictly above it, not at a sibling's key.
+    #[test]
+    fn a_shared_start_does_not_end_the_span() {
+        let map = table(&[(0x1_0000, 1, 0x2_0000), (0x1_0000, 7, 0x3_0000)]);
+        assert_eq!(span_until(&map, 0x1_0000), u64::MAX);
+        assert_eq!(span_until(&map, 0), 0x1_0000);
+    }
+
+    #[test]
+    fn an_empty_table_answers_nothing_and_spans_everything() {
+        let map = table(&[]);
+        assert_eq!(span_until(&map, 0x1_0000), u64::MAX);
+        assert!(holding_span(&map, 0x1_0000, 0x2_0000).is_none());
+    }
+
+    /// The holder is the first registration, going down from the ask's
+    /// address, that ends at or past the ask's end.
+    #[test]
+    fn holding_span_names_the_holder() {
+        let map = table(&[(0x1_0000, 1, 0x3_0000), (0x4_0000, 2, 0x5_0000)]);
+        assert_eq!(holding_span(&map, 0x1_8000, 0x2_0000), Some(((0x1_0000, 1), 0x1_0000)));
+        assert_eq!(holding_span(&map, 0x4_0000, 0x4_8000), Some(((0x4_0000, 2), 0x4_0000)));
+        // An ask no registration reaches: none.
+        assert!(holding_span(&map, 0x2_8000, 0x4_8000).is_none());
+        // An ask past every registration: none.
+        assert!(holding_span(&map, 0x9_0000, 0xa_0000).is_none());
+    }
+
+    /// The span's start is the lowest address the holder answers: a buffer
+    /// passed over below the holder raises it, so an ask beginning inside
+    /// that buffer is not answered by the holder's own start.
+    #[test]
+    fn passed_over_buffers_raise_the_span_start() {
+        let map = table(&[(0x1_0000, 1, 0x2_0000), (0x1_0000, 2, 0x1_5000)]);
+        // The ask belongs to (0x1_0000, 1); (0x1_0000, 2), passed over first,
+        // ends at 0x1_5000 and so raises `from` above the holder's start.
+        assert_eq!(holding_span(&map, 0x1_8000, 0x2_0000), Some(((0x1_0000, 1), 0x1_5000)));
+        assert_eq!(span_until(&map, 0x1_8000), u64::MAX);
+    }
+
+    /// The walk of the registrations below an ask is bounded: `NESTED_WALK`
+    /// of them at most. Pinned because that bound is what makes the span
+    /// cheap to find, and `span_until` is now a second walk of the same
+    /// table and had better stay as cheap as the first.
+    #[test]
+    fn a_holder_below_the_walk_is_not_found() {
+        /// Registrations the walk takes at most.
+        const NESTED_WALK: usize = 64;
+        // `passed` small buffers, then one that reaches the ask: it is the
+        // (passed + 1)th met going down from the ask's address.
+        let with = |passed: usize| {
+            let mut registrations: Vec<(u64, usize, u64)> = (0..passed)
+                .map(|i| (0x1_0000 + i as u64 * 0x1_000, 1, 0x1_8000 + i as u64 * 0x1_000))
+                .collect();
+            registrations.push((0, 9, 0x1_0000_0000));
+            table(&registrations)
+        };
+        assert!(
+            holding_span(&with(NESTED_WALK), 0x90_0000, 0x9_1000).is_none(),
+            "the holder is out of reach"
+        );
+        assert!(
+            holding_span(&with(NESTED_WALK - 1), 0x90_0000, 0x9_1000).is_some(),
+            "the holder is the last one met"
+        );
     }
 }
