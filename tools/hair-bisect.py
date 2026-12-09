@@ -93,6 +93,8 @@ def main():
     ap.add_argument("--restore", dest="restore", action="store_true", default=True)
     ap.add_argument("--no-restore", dest="restore", action="store_false")
     ap.add_argument("--start", action="store_true", help="start the bisect even if one is already running")
+    ap.add_argument("--one", action="store_true", help="build and install the commit picked, then stop")
+    ap.add_argument("--verdict", choices="gbs", help="feed one answer (g hair, b bald, s skip) and name the next commit")
     args = ap.parse_args()
 
     work = worktree(args.work)
@@ -108,6 +110,20 @@ def main():
         cmd = ["git", "bisect", "start", bad, good] + args.paths
         say("bisect: " + " ".join(cmd))
         sh(*cmd, cwd=work)
+
+    if args.one or args.verdict:
+        if args.verdict:
+            out = sh("git", "bisect", {"g": "good", "b": "bad", "s": "skip"}[args.verdict], cwd=work)
+            say("        " + (out.splitlines()[-1] if out else ""))
+            if "first bad commit" in out:
+                return
+        sha = sh("git", "rev-parse", "HEAD", cwd=work)
+        say(f"bisect: at {sha[:9]}  " + sh("git", "log", "-1", "--format=%s", cwd=work))
+        build(work, sha)
+        install(args.install, work, f"bisect {sha[:9]}")
+        say(f"bisect: look at the shadow, then --verdict g (hair) or b (bald). "
+            f"Or run it without --one/--verdict to answer them yourself.")
+        return
 
     n = 0
     while True:

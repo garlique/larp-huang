@@ -1063,6 +1063,10 @@ void comp_main()
                                                         rq.Abort();
                                                         break;
                                                     }
+                                                    // The walk's record budget for this ray is spent: a later candidate adds
+                                                    // nothing. Commit it as the hit and end the query, instead of walking the
+                                                    // rest of the world behind the ray for no record.
+                                                    bool rq1_full = _12686 >= _832;
                                                     float _14451 = rq.CandidateTriangleRayT();
                                                     uint _14452 = asuint(_14451);
                                                     float _14472 = rq.CandidateTriangleBarycentrics().x;
@@ -1483,7 +1487,24 @@ void comp_main()
                                                                 precise float _15440 = (-5.0f) + _15439;
                                                                 float _15445 = max(0.0f, _15440);
                                                                 bool _15455 = _14707 && (_14708 && (3u == (7u & asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, (_14851 >> 2u) * 4 + 0)))))));
-                                                                bool _15473 = _14707 && (_14708 && (0.100000001490116119384765625f <= heap_tex2d(NonUniformResourceIndex((min((_15347 >> 5u), TITLE_LIMIT)))).SampleLevel(_70, float2(_15340, _15342), asfloat(_15455 ? 1077936128u : asuint(min(_15437, _15445)))).w));
+                                                                // The console's waterfall over the wave's textures, one descriptor a pass.
+                                                                // As written this sampled every lane through its own heap slot in one
+                                                                // instruction, and a screenful of glass is 32 materials in a warp.
+                                                                bool _15473 = false;
+                                                                {
+                                                                    uint wf_todo = WaveActiveBallot(_14707 && _14708).x;
+                                                                    uint wf_mine = 1u << WaveGetLaneIndex();
+                                                                    while ((wf_todo & wf_mine) != 0u)
+                                                                    {
+                                                                        uint wf_slot = min((_15347 >> 5u), TITLE_LIMIT);
+                                                                        uint wf_lead = WaveActiveMin(((wf_todo & wf_mine) != 0u) ? wf_slot : 0xFFFFFFFFu);
+                                                                        if (wf_slot == wf_lead)
+                                                                        {
+                                                                            _15473 = 0.1f <= heap_tex2d(NonUniformResourceIndex(wf_lead)).SampleLevel(_70, float2(_15340, _15342), asfloat(_15455 ? 1077936128u : asuint(min(_15437, _15445)))).w;
+                                                                            wf_todo &= ~wf_mine;
+                                                                        }
+                                                                    }
+                                                                }
                                                                 _15476 = _15473 ? _12686 : ((_15455 ? _832 : 1u) + _12686);
                                                                 _15477 = uint(_15473);
                                                                 _15478 = _15299;
@@ -1527,6 +1548,12 @@ void comp_main()
                                                     if (_15492)
                                                     {
                                                         rq.CommitNonOpaqueTriangleHit();
+                                                        if (rq1_full)
+                                                        {
+                                                            // Nothing further can be recorded: the hit stands, so stop.
+                                                            rq.Abort();
+                                                            break;
+                                                        }
                                                     }
                                                 }
                                                 if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
@@ -2957,6 +2984,8 @@ void comp_main()
                                                             rq.Abort();
                                                             break;
                                                         }
+                                                        // The record budget is spent: the commit below ends the query (see walk 1).
+                                                        bool rq2_full = _17129 >= _16854;
                                                         float _18883 = rq.CandidateTriangleRayT();
                                                         uint _18884 = asuint(_18883);
                                                         float _18904 = rq.CandidateTriangleBarycentrics().x;
@@ -3529,7 +3558,24 @@ void comp_main()
                                                                     precise float _20063 = (-5.0f) + _20062;
                                                                     float _20068 = max(0.0f, _20063);
                                                                     bool _20078 = _17096 && (_19331 && (3u == (7u & asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, (_19474 >> 2u) * 4 + 0)))))));
-                                                                    float4 _20087 = heap_tex2d(NonUniformResourceIndex((min((_19970 >> 5u), TITLE_LIMIT)))).SampleLevel(_70, float2(_19963, _19965), asfloat(_20078 ? 1077936128u : asuint(min(_20060, _20068))));
+                                                                    // The console's waterfall over the wave's textures, one descriptor a pass.
+                                                                    // As written this sampled every lane through its own heap slot in one
+                                                                    // instruction, and a screenful of glass is 32 materials in a warp.
+                                                                    float4 _20087 = (float4)0.0f;
+                                                                    {
+                                                                        uint wf_todo = WaveActiveBallot(true).x;
+                                                                        uint wf_mine = 1u << WaveGetLaneIndex();
+                                                                        while ((wf_todo & wf_mine) != 0u)
+                                                                        {
+                                                                            uint wf_slot = min((_19970 >> 5u), TITLE_LIMIT);
+                                                                            uint wf_lead = WaveActiveMin(((wf_todo & wf_mine) != 0u) ? wf_slot : 0xFFFFFFFFu);
+                                                                            if (wf_slot == wf_lead)
+                                                                            {
+                                                                                _20087 = heap_tex2d(NonUniformResourceIndex(wf_lead)).SampleLevel(_70, float2(_19963, _19965), asfloat(_20078 ? 1077936128u : asuint(min(_20060, _20068))));
+                                                                                wf_todo &= ~wf_mine;
+                                                                            }
+                                                                        }
+                                                                    }
                                                                     float _20089 = _20087.w;
                                                                     bool _20095 = _17096 && (_19331 && (0.100000001490116119384765625f <= _20089));
                                                                     _20098 = _20095 ? _17129 : ((_20078 ? _16854 : 1u) + _17129);
@@ -3585,6 +3631,12 @@ void comp_main()
                                                         if (_20114)
                                                         {
                                                             rq.CommitNonOpaqueTriangleHit();
+                                                            if (rq2_full)
+                                                            {
+                                                                // Nothing further can be recorded: the hit stands, so stop.
+                                                                rq.Abort();
+                                                                break;
+                                                            }
                                                         }
                                                     }
                                                     if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
@@ -3821,6 +3873,8 @@ void comp_main()
                                                                         rq.Abort();
                                                                         break;
                                                                     }
+                                                                    // The record budget is spent: the commit below ends the query (see walk 1).
+                                                                    bool rq5_full = _20348 >= _16854;
                                                                     float _22092 = rq.CandidateTriangleRayT();
                                                                     uint _22093 = asuint(_22092);
                                                                     float _22113 = rq.CandidateTriangleBarycentrics().x;
@@ -4219,7 +4273,24 @@ void comp_main()
                                                                                 precise float _23086 = (-5.0f) + _23085;
                                                                                 float _23091 = max(0.0f, _23086);
                                                                                 bool _23101 = _17096 && (_22354 && (3u == (7u & asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, (_22497 >> 2u) * 4 + 0)))))));
-                                                                                bool _23117 = _17096 && (_22354 && (0.100000001490116119384765625f <= heap_tex2d(NonUniformResourceIndex((min((_22993 >> 5u), TITLE_LIMIT)))).SampleLevel(_70, float2(_22986, _22988), asfloat(_23101 ? 1077936128u : asuint(min(_23083, _23091)))).w));
+                                                                                // The console's waterfall over the wave's textures, one descriptor a pass.
+                                                                                // As written this sampled every lane through its own heap slot in one
+                                                                                // instruction, and a screenful of glass is 32 materials in a warp.
+                                                                                bool _23117 = false;
+                                                                                {
+                                                                                    uint wf_todo = WaveActiveBallot(_17096 && _22354).x;
+                                                                                    uint wf_mine = 1u << WaveGetLaneIndex();
+                                                                                    while ((wf_todo & wf_mine) != 0u)
+                                                                                    {
+                                                                                        uint wf_slot = min((_22993 >> 5u), TITLE_LIMIT);
+                                                                                        uint wf_lead = WaveActiveMin(((wf_todo & wf_mine) != 0u) ? wf_slot : 0xFFFFFFFFu);
+                                                                                        if (wf_slot == wf_lead)
+                                                                                        {
+                                                                                            _23117 = 0.1f <= heap_tex2d(NonUniformResourceIndex(wf_lead)).SampleLevel(_70, float2(_22986, _22988), asfloat(_23101 ? 1077936128u : asuint(min(_23083, _23091)))).w;
+                                                                                            wf_todo &= ~wf_mine;
+                                                                                        }
+                                                                                    }
+                                                                                }
                                                                                 _23120 = _23117 ? _20348 : ((_23101 ? _16854 : 1u) + _20348);
                                                                                 _23121 = uint(_23117);
                                                                             }
@@ -4251,6 +4322,12 @@ void comp_main()
                                                                     if (_23130)
                                                                     {
                                                                         rq.CommitNonOpaqueTriangleHit();
+                                                                        if (rq5_full)
+                                                                        {
+                                                                            // Nothing further can be recorded: the hit stands, so stop.
+                                                                            rq.Abort();
+                                                                            break;
+                                                                        }
                                                                     }
                                                                 }
                                                                 if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
@@ -5759,6 +5836,8 @@ void comp_main()
                                                         rq.Abort();
                                                         break;
                                                     }
+                                                    // The record budget is spent: the commit below ends the query (see walk 1).
+                                                    bool rq3_full = _1203 >= _832;
                                                     float _2988 = rq.CandidateTriangleRayT();
                                                     uint _2989 = asuint(_2988);
                                                     float _3009 = rq.CandidateTriangleBarycentrics().x;
@@ -6079,7 +6158,24 @@ void comp_main()
                                                                     precise float _3783 = 7.0f + log2(_3776);
                                                                     float _3789 = max(0.0f, _3780);
                                                                     float _3794 = max(0.0f, _3783);
-                                                                    float4 _3809 = heap_tex2d(NonUniformResourceIndex((min((_3694 >> 5u), TITLE_LIMIT)))).SampleLevel(_70, float2(_3688, _3690), min(_3794, _3789));
+                                                                    // The console's waterfall over the wave's textures, one descriptor a pass.
+                                                                    // As written this sampled every lane through its own heap slot in one
+                                                                    // instruction, and a screenful of glass is 32 materials in a warp.
+                                                                    float4 _3809 = (float4)0.0f;
+                                                                    {
+                                                                        uint wf_todo = WaveActiveBallot(true).x;
+                                                                        uint wf_mine = 1u << WaveGetLaneIndex();
+                                                                        while ((wf_todo & wf_mine) != 0u)
+                                                                        {
+                                                                            uint wf_slot = min((_3694 >> 5u), TITLE_LIMIT);
+                                                                            uint wf_lead = WaveActiveMin(((wf_todo & wf_mine) != 0u) ? wf_slot : 0xFFFFFFFFu);
+                                                                            if (wf_slot == wf_lead)
+                                                                            {
+                                                                                _3809 = heap_tex2d(NonUniformResourceIndex(wf_lead)).SampleLevel(_70, float2(_3688, _3690), min(_3794, _3789));
+                                                                                wf_todo &= ~wf_mine;
+                                                                            }
+                                                                        }
+                                                                    }
                                                                     float _3811 = _3809.w;
                                                                     _33020 = _1203 + uint(_1166 && (_3187 ? false : (!(_3811 >= _3244))));
                                                                     _33021 = (_1166 && (_3187 ? false : (_3811 >= _3244))) ? 4294967295u : 0u;
@@ -6198,6 +6294,12 @@ void comp_main()
                                                     if (_3893)
                                                     {
                                                         rq.CommitNonOpaqueTriangleHit();
+                                                        if (rq3_full)
+                                                        {
+                                                            // Nothing further can be recorded: the hit stands, so stop.
+                                                            rq.Abort();
+                                                            break;
+                                                        }
                                                     }
                                                 }
                                                 if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
@@ -7617,6 +7719,8 @@ void comp_main()
                                                             rq.Abort();
                                                             break;
                                                         }
+                                                        // The record budget is spent: the commit below ends the query (see walk 1).
+                                                        bool rq4_full = _5538 >= _5265;
                                                         float _7292 = rq.CandidateTriangleRayT();
                                                         uint _7293 = asuint(_7292);
                                                         float _7313 = rq.CandidateTriangleBarycentrics().x;
@@ -7950,7 +8054,24 @@ void comp_main()
                                                                         precise float _8075 = 7.0f + log2(_8069);
                                                                         float _8080 = max(0.0f, _8073);
                                                                         float _8085 = max(0.0f, _8075);
-                                                                        float4 _8099 = heap_tex2d(NonUniformResourceIndex((min((_7989 >> 5u), TITLE_LIMIT)))).SampleLevel(_70, float2(_7983, _7986), min(_8085, _8080));
+                                                                        // The console's waterfall over the wave's textures, one descriptor a pass.
+                                                                        // As written this sampled every lane through its own heap slot in one
+                                                                        // instruction, and a screenful of glass is 32 materials in a warp.
+                                                                        float4 _8099 = (float4)0.0f;
+                                                                        {
+                                                                            uint wf_todo = WaveActiveBallot(true).x;
+                                                                            uint wf_mine = 1u << WaveGetLaneIndex();
+                                                                            while ((wf_todo & wf_mine) != 0u)
+                                                                            {
+                                                                                uint wf_slot = min((_7989 >> 5u), TITLE_LIMIT);
+                                                                                uint wf_lead = WaveActiveMin(((wf_todo & wf_mine) != 0u) ? wf_slot : 0xFFFFFFFFu);
+                                                                                if (wf_slot == wf_lead)
+                                                                                {
+                                                                                    _8099 = heap_tex2d(NonUniformResourceIndex(wf_lead)).SampleLevel(_70, float2(_7983, _7986), min(_8085, _8080));
+                                                                                    wf_todo &= ~wf_mine;
+                                                                                }
+                                                                            }
+                                                                        }
                                                                         float _8101 = _8099.w;
                                                                         _32697 = _5524;
                                                                         _32698 = asuint(_7983);
@@ -8178,6 +8299,12 @@ void comp_main()
                                                         if (_8350)
                                                         {
                                                             rq.CommitNonOpaqueTriangleHit();
+                                                            if (rq4_full)
+                                                            {
+                                                                // Nothing further can be recorded: the hit stands, so stop.
+                                                                rq.Abort();
+                                                                break;
+                                                            }
                                                         }
                                                     }
                                                     if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
@@ -8412,6 +8539,8 @@ void comp_main()
                                                                         rq.Abort();
                                                                         break;
                                                                     }
+                                                                    // The record budget is spent: the commit below ends the query (see walk 1).
+                                                                    bool rq6_full = _8585 >= _5265;
                                                                     float _10327 = rq.CandidateTriangleRayT();
                                                                     uint _10328 = asuint(_10327);
                                                                     float _10348 = rq.CandidateTriangleBarycentrics().x;
@@ -8726,7 +8855,24 @@ void comp_main()
                                                                                     precise float _11106 = 7.0f + log2(_11100);
                                                                                     float _11111 = max(0.0f, _11104);
                                                                                     float _11116 = max(0.0f, _11106);
-                                                                                    float4 _11130 = heap_tex2d(NonUniformResourceIndex((min((_11020 >> 5u), TITLE_LIMIT)))).SampleLevel(_70, float2(_11014, _11016), min(_11116, _11111));
+                                                                                    // The console's waterfall over the wave's textures, one descriptor a pass.
+                                                                                    // As written this sampled every lane through its own heap slot in one
+                                                                                    // instruction, and a screenful of glass is 32 materials in a warp.
+                                                                                    float4 _11130 = (float4)0.0f;
+                                                                                    {
+                                                                                        uint wf_todo = WaveActiveBallot(true).x;
+                                                                                        uint wf_mine = 1u << WaveGetLaneIndex();
+                                                                                        while ((wf_todo & wf_mine) != 0u)
+                                                                                        {
+                                                                                            uint wf_slot = min((_11020 >> 5u), TITLE_LIMIT);
+                                                                                            uint wf_lead = WaveActiveMin(((wf_todo & wf_mine) != 0u) ? wf_slot : 0xFFFFFFFFu);
+                                                                                            if (wf_slot == wf_lead)
+                                                                                            {
+                                                                                                _11130 = heap_tex2d(NonUniformResourceIndex(wf_lead)).SampleLevel(_70, float2(_11014, _11016), min(_11116, _11111));
+                                                                                                wf_todo &= ~wf_mine;
+                                                                                            }
+                                                                                        }
+                                                                                    }
                                                                                     float _11132 = _11130.w;
                                                                                     _32565 = _8585 + uint(_5507 && (_10522 ? false : (!(_11132 >= _10578))));
                                                                                     _32566 = (_5507 && (_10522 ? false : (_11132 >= _10578))) ? 4294967295u : 0u;
@@ -8833,6 +8979,12 @@ void comp_main()
                                                                     if (_11210)
                                                                     {
                                                                         rq.CommitNonOpaqueTriangleHit();
+                                                                        if (rq6_full)
+                                                                        {
+                                                                            // Nothing further can be recorded: the hit stands, so stop.
+                                                                            rq.Abort();
+                                                                            break;
+                                                                        }
                                                                     }
                                                                 }
                                                                 if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)

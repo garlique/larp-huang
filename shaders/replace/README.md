@@ -210,38 +210,26 @@ RayQuery<RAY_FLAG_NONE> q; q.TraceRayInline(scene, flags, mask, ray); ...
 
 Three rules a walk has to keep, each one paid for in a measured frame.
 
-- A V-buffer walk ends where the title's own cap ends it, and nowhere else. Do not
-  end one early because the ray's record budget is spent: the candidates past the
-  budget are the hair. Past the budget the body skips the material chase and the
-  alpha test, writes no record and commits unconditionally, so the answer the code
-  after the exit reads is the *furthest* candidate down the ray. Any stop before that
-  changes the hit, and both shapes of it were tried: commit the candidate in hand and
-  the ray answers with a surface whose alpha was never tested (71dcc2c, and every
-  character's shadow went bald with it); end the walk with the state the cap stop
-  leaves and the walk's own answer is gone just the same (6fc9754, still bald). There
-  is no bound on this walk that preserves the reported hit, because committing each
-  candidate is what shortens the ray and the candidates it shortens past are the
-  hair. If a walk of this shape must cost less, the lever is the cap itself (`_1013`,
-  cb +0x1AC, the title's own constant), not a stop the console does not have.
-- Do not put a waterfall over the wave's textures inside these walks. The console's
-  listing samples the alpha test inside such a loop because its walk is wave-coherent
-  compute; the port's walks are per-lane `RayQuery`s, so the lanes of a wave sit at
-  different candidate iterations of their own queries, and a `WaveActiveBallot` and
-  `WaveActiveMin` asked what is active inside a loop whose condition each lane clears
-  its own bit in answer for a set the driver picks. What it lands on is the alpha
-  test, and the alpha test is whether a hair card is committed at all (97e8ce0, out
-  again in this commit). A lane-chosen `ResourceDescriptorHeap` slot in one
-  instruction is what the console's own listing has here; leave it.
+- A candidate loop ends when the ray's record budget is spent. On the console the
+  walk stops adding hits and shortens the ray; a `RayQuery` has no such lever, so
+  a loop that only commits keeps enumerating candidates to the ray's `tmax`, each
+  one running the material record chase and the alpha test for a record that can
+  no longer be written. Commit the candidate, then `Abort()` and break, once the
+  site's own record counter has passed its limit. `6d7fe7745ab9c6d8` does this at
+  all six of its walks and the cost was 33 ms a frame with a windshield across the
+  screen before it.
+- The candidate body samples through the console's waterfall over the wave's
+  textures. The console's listing runs the alpha test inside a loop over the
+  distinct textures of the wave, so the descriptor is uniform in each pass. One
+  instruction that takes a lane-chosen `ResourceDescriptorHeap` slot instead puts
+  up to 32 descriptors in one warp, and the title's ray binning, which is what
+  makes those textures mostly the same, buys nothing.
 - Counters and hit samples are for diagnostics builds only. The translation says
   so with [`sites::counted`], and a replacement says it with `rt_count` guarded by
   `LARP_RT_COUNTS`, which `apps/larp/build.rs` defines only when the `diagnostics`
   feature is on. Unguarded, they are an atomic add per counter per wave into one
   cache line of one buffer: fourteen counters in `6d7fe7745ab9c6d8` came to over a
-  million atomic adds a frame at full-screen glass, for numbers nothing prints. That
-  this is the frame time and not a tidiness rule is measured: v0.44 and v0.45 ran
-  byte-identical shader sources and the same walk, and the only thing that differed
-  was that v0.45's containers had been compiled with `LARP_RT_COUNTS` on, which is
-  the whole of the difference between no dip and a hard one at full-screen glass.
+  million atomic adds a frame at full-screen glass, for numbers nothing prints.
   Guarding the source is half the rule, because what ships is the container, and
   a container's name says nothing about the flags that made it. So `build.rs`
   records the flags of every container it writes, in `target/shader-replace.dxil-flags`
