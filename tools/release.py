@@ -237,6 +237,8 @@ FORK_DEFAULTS = [
     "  or =tint for the darkening alone (2f742cd)",
     "the weather, stuck by a forced-weather lock in retail 1.0.2.1, is released;",
     "  LARP_WEATHER_FIX=0, off, false or no leaves it as the title has it (2fc564e)",
+    "the endless instance-map lookup that freezes a render worker is bounded;",
+    "  LARP_TINT_FIX=0, off, false or no leaves the title's own probe in place",
 ]
 
 

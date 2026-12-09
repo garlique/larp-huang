@@ -22,6 +22,7 @@ mod run;
 mod shader;
 mod startup_report;
 mod subrender;
+mod tintfix;
 mod translate;
 mod weather;
 mod ziplogs;

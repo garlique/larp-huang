@@ -252,6 +252,10 @@ pub fn run(
     crate::subrender::recording_threads(&hash, image.base());
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
+    // The instance map lookup that probes for ever on a key the map does not hold,
+    // which spins a render worker and stops frames beginning again (before any title
+    // code runs; DelusionFix's placement of larpcity/larp #553).
+    crate::tintfix::install(&hash, image.base());
     crate::hooks::fence_wait(&hash, image.base());
     crate::hooks::audio_mix_unlock(&hash, image.base());
     crate::hooks::spatial_audio_init(&hash, image.base());
