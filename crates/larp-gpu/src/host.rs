@@ -6954,8 +6954,9 @@ fn blocked_by(
 fn stale_under_flights(runs: &[&HostList]) -> bool {
     use std::sync::Arc;
     // Per copy, the span of what is refreshed (a flush brings that much
-    // up to date at most).
+    // up to date at most), and where each copy is in it.
     let mut spans: Vec<(Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
+    let mut at: FastMap<usize, usize> = FastMap::default();
     for list in runs {
         for step in &list.deferred().copies {
             // A range brought up to date exactly by the engine's size
@@ -6969,10 +6970,14 @@ fn stale_under_flights(runs: &[&HostList]) -> bool {
             if let Some((shadow, address, len)) = refreshed
                 && shadow.writes_pending()
             {
-                match spans.iter_mut().find(|s| Arc::ptr_eq(&s.0, shadow)) {
-                    Some(s) => (s.1, s.2) = (s.1.min(*address), s.2.max(*address + *len)),
-                    None => spans.push((shadow.clone(), *address, *address + *len)),
-                }
+                add_span(
+                    &mut spans,
+                    &mut at,
+                    Arc::as_ptr(shadow) as usize,
+                    || shadow.clone(),
+                    *address,
+                    *len,
+                );
             }
         }
     }
@@ -6982,6 +6987,152 @@ fn stale_under_flights(runs: &[&HostList]) -> bool {
     // there.
     let mut runs_left = 512;
     spans.iter().any(|(shadow, from, to)| shadow.merge_under_writes(*from, *to - *from, &mut runs_left))
+}
+
+/// Grows `spans` to hold a refresh of `len` bytes at `address` of the copy
+/// `key` names: a copy seen first takes a new entry, and one seen again
+/// grows that entry's span to cover this range too. `at` maps each key to its
+/// entry, so a copy refreshed through several of a submission's ranges costs
+/// one look-up instead of a walk of what is gathered so far: the same reason
+/// `Batch::index` exists (`Batch::entry`'s note records a run that searched
+/// some 4,100 copies for every refresh of a submission).
+///
+/// Pointer identity is the equality relation, as `Arc::ptr_eq` gave it: every
+/// copy `spans` has taken holds a count of its own, so what `key` names lives
+/// as long as its entry does and no other copy can be allocated at it.
+///
+/// Entries stay in the order their copies were first asked for: `spans` is
+/// walked in that order by the caller, which spends a bound of changed runs
+/// across the copies in it.
+fn add_span<C>(
+    spans: &mut Vec<(C, usize, usize)>,
+    at: &mut FastMap<usize, usize>,
+    key: usize,
+    new: impl FnOnce() -> C,
+    address: usize,
+    len: usize,
+) {
+    match at.get(&key).copied() {
+        Some(entry) => {
+            let span = &mut spans[entry];
+            (span.1, span.2) = (span.1.min(address), span.2.max(address + len));
+        }
+        None => {
+            at.insert(key, spans.len());
+            spans.push((new(), address, address + len));
+        }
+    }
+}
+
+/// `add_span` against the walk of gathered copies it replaced: the same
+/// entries, in the same order, holding the same spans.
+#[cfg(test)]
+mod add_span_tests {
+    use super::*;
+
+    /// What the caller reads: `(copy, span)` pairs.
+    type Spans = Vec<(usize, usize, usize)>;
+
+    fn gather(keys: &[(usize, usize, usize)]) -> Spans {
+        let mut spans: Spans = Vec::new();
+        let mut at: FastMap<usize, usize> = FastMap::default();
+        for &(key, address, len) in keys {
+            add_span(&mut spans, &mut at, key, || key, address, len);
+        }
+        spans
+    }
+
+    /// The rule `add_span` replaced: find the copy by walking what is
+    /// gathered so far, in insertion order.
+    fn gather_by_walk(keys: &[(usize, usize, usize)]) -> Spans {
+        let mut spans: Spans = Vec::new();
+        for &(key, address, len) in keys {
+            match spans.iter_mut().find(|s| s.0 == key) {
+                Some(s) => (s.1, s.2) = (s.1.min(address), s.2.max(address + len)),
+                None => spans.push((key, address, address + len)),
+            }
+        }
+        spans
+    }
+
+    /// A copy seen first takes an entry, in the order its copies were asked
+    /// for, and the span of one asked at several places is the span from its
+    /// lowest address to the end of its furthest range: the hull, not the
+    /// union, which is what a flush brings up to date at most.
+    #[test]
+    fn copies_take_entries_in_the_order_they_are_asked_for() {
+        assert_eq!(gather(&[(7, 0x1_0000, 0x40)]), vec![(7, 0x1_0000, 0x1_0040)]);
+        assert_eq!(
+            gather(&[(7, 0x1_0000, 0x40), (9, 0x2_0000, 0x40), (5, 0x3_0000, 0x40)]),
+            vec![(7, 0x1_0000, 0x1_0040), (9, 0x2_0000, 0x2_0040), (5, 0x3_0000, 0x3_0040)],
+            "first seen first"
+        );
+        assert_eq!(
+            gather(&[(7, 0x1_0000, 0x40), (7, 0x1_2000, 0x40), (7, 0x1_1000, 0x40)]),
+            vec![(7, 0x1_0000, 0x1_2040)],
+            "one entry, the hull of the three"
+        );
+    }
+
+    /// Ranges that are disjoint, adjacent, nested or identical all give the
+    /// same hull: the copy is one span, however the ranges lie in it.
+    #[test]
+    fn the_span_is_the_hull_of_every_range() {
+        for (name, ranges) in [
+            ("disjoint with a gap", [(7, 0x100, 0x10), (7, 0x900, 0x10)]),
+            ("touching", [(7, 0x100, 0x10), (7, 0x110, 0x10)]),
+            ("overlapping", [(7, 0x100, 0x40), (7, 0x120, 0x40)]),
+            ("nested, asked outer last", [(7, 0x120, 0x10), (7, 0x100, 0x40)]),
+            ("nested, asked outer first", [(7, 0x100, 0x40), (7, 0x120, 0x10)]),
+            ("identical", [(7, 0x100, 0x40), (7, 0x100, 0x40)]),
+            ("asked at the same address, other lengths", [(7, 0x100, 0x40), (7, 0x100, 0x1)]),
+            ("a zero-length ask", [(7, 0x100, 0x40), (7, 0x200, 0x0)]),
+        ] {
+            assert_eq!(
+                gather(&ranges),
+                gather_by_walk(&ranges),
+                "{name}: the index changed what is gathered"
+            );
+        }
+        assert_eq!(
+            gather(&[(7, 0x100, 0x40), (7, 0x200, 0x0)]),
+            vec![(7, 0x100, 0x200)],
+            "a zero-length ask still reaches its address"
+        );
+    }
+
+    /// Two copies that never met each other keep their own entries, and an
+    /// address refreshed in both is gathered twice.
+    #[test]
+    fn different_copies_never_share_an_entry() {
+        let gathered = gather(&[(7, 0x100, 0x40), (8, 0x100, 0x40), (7, 0x100, 0x40)]);
+        assert_eq!(gathered, vec![(7, 0x100, 0x140), (8, 0x100, 0x140)]);
+    }
+
+    /// The index is the whole change: over interleaved copies and ranges it
+    /// gathers exactly what the walk of gathered copies gathered.
+    #[test]
+    fn the_index_gathers_what_the_walk_gathered() {
+        let mut seed = 0x1234_5678_9ABC_DEF0u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as usize
+        };
+        for round in 0..200 {
+            let keys: Vec<(usize, usize, usize)> = (0..40)
+                .map(|_| {
+                    (
+                        1 + next() % 9,
+                        0x1_0000 + next() % (0x1_0000 * 9),
+                        next() % 0x2000,
+                    )
+                })
+                .collect();
+            assert_eq!(gather(&keys), gather_by_walk(&keys), "round {round}");
+        }
+    }
 }
 
 /// A fence signal on a queue ([`late`]): goes behind the flights in the
