@@ -335,6 +335,29 @@ fn env(s: &Setting) -> Option<(String, f64)> {
 
 /// Gives the layer the value of one of its own options that takes effect
 /// while the title runs (`None`: its default); nothing for the others.
+/// Values the layer will not raise above the title's own, and why.
+///
+/// `rt_directional_shadows` is one, measured on b99f876b74d4a77f (RTX, Windows)
+/// against the same frame's own structures: the profile this layer and upstream
+/// both seed raises it to High, and the title then builds its sun-shadow trace on
+/// a top level holding 1,244 of the 3,479 bottom levels the run's full caster
+/// structure has - 2,235 casters the sun shadow is never told about, and a
+/// character's hair is among what is missing: it casts no shadow and takes none,
+/// while the reflections, traced shadows and irradiance, which are handed the full
+/// structure, show the hair fine. The title picks that reduced structure at both
+/// Medium and High (at High it also switches to its `RTShadowTrace32TemporalHQ*`
+/// trace programs, and those queries are *wider* - mask `0xE5` against `0xA0` and
+/// no back-face cull - so no ray flag, mask, alpha quality, render phase or caster
+/// we host is what excludes it: the caster set the title hands that mode is short).
+/// A raise is therefore refused, whatever `settings.ini`, F10 or a future profile
+/// asks for; a lower value is the title's business and passes.
+pub(crate) fn ceiling(key: &str, want: f64, title: f64) -> Option<f64> {
+    match key {
+        "rt_directional_shadows" if want > title => None,
+        _ => Some(want),
+    }
+}
+
 fn ours(target: Target, value: Option<f64>) {
     use larp_gpu::reflex::{self, Mode};
     match target {
@@ -1057,6 +1080,20 @@ pub unsafe fn applying(block: *mut u8) {
         match o.written() {
             None => o.title = Some(was),
             Some(v) => {
+                // Some settings are not ours to raise over what the title chose for
+                // itself ([`ceiling`]): left at the title's own, and said in the line
+                // that lists what of ours went in.
+                let Some(v) = ceiling(o.def.key, v, was) else {
+                    if first {
+                        o.title = Some(was);
+                        ours.push(format!(
+                            "{} left at the title's {} (raising it costs the hair its own casters)",
+                            o.def.key,
+                            o.number(was)
+                        ));
+                    }
+                    continue;
+                };
                 if first {
                     o.title = Some(was);
                 }
@@ -1366,5 +1403,48 @@ mod tests {
         assert_eq!(scale_from_env("0.75"), Some(("0.75".to_owned(), 0.75)));
         assert_eq!(scale_from_env("0.2"), None);
         assert_eq!(scale_from_env("junk"), None);
+    }
+}
+
+#[cfg(test)]
+mod ceiling_tests {
+    use super::ceiling;
+
+    /// A raise of the sun shadows over the title's own is refused: the title then
+    /// builds that mode's sun-shadow trace over 1,244 of the run's 3,479 casters,
+    /// and the hair stops casting and taking shadows (measured on b99f876b74d4a77f).
+    #[test]
+    fn sun_shadows_are_never_raised_above_the_title() {
+        for high in [1.0, 2.0, 3.0] {
+            // The title's own Low: anything above it is refused.
+            assert_eq!(ceiling("rt_directional_shadows", high, 0.0), None, "from Low to {high}");
+            // The title's own Medium: only High is refused.
+            assert_eq!(ceiling("rt_directional_shadows", high, 1.0), if high > 1.0 { None } else { Some(high) }, "from Medium to {high}");
+        }
+    }
+
+    /// The title's own value, and any lower one, pass: what the title chose for
+    /// itself is not ours to override, and less is its own business.
+    #[test]
+    fn the_title_s_own_value_and_lower_ones_pass() {
+        assert_eq!(ceiling("rt_directional_shadows", 0.0, 0.0), Some(0.0));
+        assert_eq!(ceiling("rt_directional_shadows", 1.0, 1.0), Some(1.0));
+        assert_eq!(ceiling("rt_directional_shadows", 0.0, 2.0), Some(0.0), "a lowering");
+    }
+
+    /// Only that key is held: every other setting the profile raises still goes in,
+    /// so this cannot quietly disarm the whole profile.
+    #[test]
+    fn no_other_setting_is_touched() {
+        for key in [
+            "rt_local_shadows",
+            "shadow_soft_shadows",
+            "shadow_alpha_shadow_quality",
+            "bvh_quality",
+            "reflection_quality",
+            "global_illumination_quality",
+        ] {
+            assert_eq!(ceiling(key, 3.0, 0.0), Some(3.0), "{key}");
+        }
     }
 }

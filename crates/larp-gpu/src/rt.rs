@@ -720,6 +720,17 @@ static DECLARED: Mutex<Vec<(String, [u64; 3])>> = Mutex::new(Vec::new());
 /// Counts `what` for the program with this hash (as logs name it): in [`P`] if it is in the
 /// table, else (diagnostics builds) in [`DECLARED`]: a structure slot outside the table is
 /// one a replacement declares.
+/// Diagnostics: for each ray-query program, the top levels it was bound a structure view
+/// of, and how many instances each held. Which top level sits under a table slot is the
+/// title's choice per quality level and nothing else here says it: `rt_directional_shadows`
+/// at High runs a different trace family from Low over the *same* two structure-view dwords
+/// (root parameter 1, dwords 24 and 8), so a caster set that disappears between the two can
+/// only go with a different top level under that slot.
+#[cfg(feature = "diagnostics")]
+static BOUND: std::sync::Mutex<
+    Option<std::collections::HashMap<String, std::collections::BTreeMap<u64, u64>>>,
+> = std::sync::Mutex::new(None);
+
 fn count(hash: &str, what: usize) {
     if let Some(k) = u64::from_str_radix(hash, 16).ok().and_then(larp_shader::emit::sites::program) {
         P[k][what].fetch_add(1, Ordering::Relaxed);
@@ -1241,6 +1252,14 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
             }
             None => pool,
         };
+        #[cfg(feature = "diagnostics")]
+        if let Ok(mut bound) = BOUND.lock() {
+            bound
+                .get_or_insert_with(Default::default)
+                .entry(hash.to_owned())
+                .or_default()
+                .insert(s.gpu, s.range.as_ref().map_or(0, |r| r.len / 64));
+        }
         count(hash, P_BOUND_HOST);
         return Some((s.gpu, array));
     }
@@ -3120,7 +3139,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         ready.copies.instances.bind(l);
         l.hold(Box::new(array.clone()));
         #[cfg(feature = "diagnostics")]
-        count_instances(&job.described, table, offsets);
+        count_instances(job.dest, &job.described, table, offsets);
         let array_gpu = ready.copies.gpu + array.at;
         // SAFETY: an open list, live buffers.
         unsafe {
@@ -3689,8 +3708,29 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
 /// one, by the instance pass's table of (title, host) pairs and the copies' offsets beside it;
 /// and those that name no host structure at an address whose structure ended with its memory
 /// ([`ENDED`]).
+/// Diagnostics: per top-level build, by the card address the title built it at, the instances
+/// the title described - each bottom level it names, with that instance's inclusion mask and
+/// flags. `rt_directional_shadows` at High points the sun-shadow trace at a 1,024-instance top
+/// level where at Low the same slot holds 2,048, and what those missing instances were is the
+/// thing nobody has been able to say; this is the only place both are known together.
 #[cfg(feature = "diagnostics")]
-fn count_instances(described: &[[u32; 16]], table: &[u64], offsets: &[u32]) {
+static TOP_INSTANCE_SETS: std::sync::Mutex<
+    Option<std::collections::BTreeMap<u64, std::collections::BTreeMap<u64, (u32, u32)>>>,
+> = std::sync::Mutex::new(None);
+
+#[cfg(feature = "diagnostics")]
+fn count_instances(dest: u64, described: &[[u32; 16]], table: &[u64], offsets: &[u32]) {
+    if let Ok(mut tops) = TOP_INSTANCE_SETS.lock() {
+        let tops = tops.get_or_insert_with(Default::default);
+        let top = tops.entry(dest).or_default();
+        for d in described {
+            let bottom = u64::from(d[14]) | u64::from(d[15]) << 32;
+            if bottom != 0 {
+                // The descriptor's tenth dword: bits 0..7 the inclusion mask, 8..15 the flags.
+                top.insert(bottom, (d[10] & 0xFF, (d[10] >> 8) & 0xFF));
+            }
+        }
+    }
     let (mut with, mut without) = (0u64, 0u64);
     let mut unnamed: Vec<u64> = Vec::new();
     for d in described {
@@ -4830,6 +4870,134 @@ pub(crate) fn report(frames: f64) {
     let leaves: Vec<u64> = LEAVES[0].iter().map(|v| v.swap(0, Ordering::Relaxed)).collect();
     let all: Vec<u64> = LEAVES[1].iter().map(|v| v.load(Ordering::Relaxed)).collect();
     let lp = |k: usize| format!("{:.1} ({})", leaves[k] as f64 / frames, all[k]);
+    // Which top level each program is pointed at. The counts of instances per top level,
+    // reported below, differ a lot (4 to 2,048); this is what says which program saw which.
+    #[cfg(feature = "diagnostics")]
+    if let Ok(bound) = BOUND.lock()
+        && let Some(bound) = bound.as_ref() {
+        let mut lines: Vec<String> = bound
+            .iter()
+            .map(|(hash, tops) | {
+                let tops: String = tops
+                    .iter()
+                    .map(|(gpu, insts)| format!("{gpu:#x} ({insts} instances)"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{hash}: {tops}")
+            })
+            .collect();
+        lines.sort();
+        tracing::debug!("  host ray tracing, top levels each program binds: {}", lines.join(" | "));
+    }
+    // What the biggest two top levels of this run hold, and what the smaller of them is
+    // missing: instance counts, the inclusion masks in use, and up to twelve bottom levels
+    // named by the larger and not by the smaller.
+    #[cfg(feature = "diagnostics")]
+    if let Ok(tops) = TOP_INSTANCE_SETS.lock()
+        && let Some(tops) = tops.as_ref() {
+        let mut order: Vec<(&u64, &std::collections::BTreeMap<u64, (u32, u32)>)> = tops.iter().collect();
+        order.sort_by_key(|(_, insts)| std::cmp::Reverse(insts.len()));
+        for (gpu, insts) in order.iter().take(4) {
+            let mut masks: std::collections::BTreeMap<u32, usize> = Default::default();
+            let mut flags: std::collections::BTreeMap<u32, usize> = Default::default();
+            for (mask, flag) in insts.values() {
+                *masks.entry(*mask).or_default() += 1;
+                *flags.entry(*flag).or_default() += 1;
+            }
+            let masks = masks.iter().map(|(m, n)| format!("{m:#04x}:{n}")).collect::<Vec<_>>().join(" ");
+            let flags = flags.iter().map(|(f, n)| format!("{f:#04x}:{n}")).collect::<Vec<_>>().join(" ");
+            tracing::debug!(
+                "  host ray tracing, top level {gpu:#x}: {} instances, masks [{masks}], flags [{flags}]",
+                insts.len()
+            );
+        }
+        // Per top level: what it does not hold that the run's biggest one does, with the
+        // triangles of what is missing. Hair cards are many bottom levels of a few hundred
+        // triangles each and a world chunk is one of hundreds of thousands, so the size of
+        // what is absent says whether what is absent is hair.
+        {
+            let map = map_read();
+            let mut tri: std::collections::HashMap<u64, u64> = Default::default();
+            if let Some(map) = map.as_ref() {
+                for s in map.values() {
+                    if !s.top {
+                        if let Some(r) = &s.range {
+                            tri.insert(s.gpu, r.triangles);
+                        }
+                    }
+                }
+            }
+            drop(map);
+            let union: std::collections::BTreeSet<u64> =
+                order.iter().flat_map(|(_, i)| i.keys().copied()).collect();
+            if let Some((_, big)) = order.first() {
+                for (gpu, insts) in order.iter() {
+                    let miss: Vec<u64> = big.keys().filter(|b| !insts.contains_key(b)).copied().collect();
+                    let shown: Vec<String> = miss
+                        .iter()
+                        .take(8)
+                        .map(|b| format!("{b:#x} ({} tri)", tri.get(b).copied().unwrap_or(u64::MAX)))
+                        .collect();
+                    tracing::debug!(
+                        "  host ray tracing, top level {gpu:#x} ({} instances) lacks {} of the run's largest ({}) bottom levels: {}",
+                        insts.len(),
+                        miss.len(),
+                        big.len(),
+                        shown.join(", ")
+                    );
+                }
+                tracing::debug!(
+                    "  host ray tracing, bottom levels named by any top level this run: {}",
+                    union.len()
+                );
+            }
+        }
+        if let (Some((big_gpu, big)), Some((small_gpu, small))) = (order.first(), order.get(1)) {
+            let missing: Vec<String> = big
+                .keys()
+                .filter(|b| !small.contains_key(b))
+                .take(12)
+                .map(|b| format!("{b:#x}"))
+                .collect();
+            let gone = big.keys().filter(|b| !small.contains_key(b)).count();
+            tracing::debug!(
+                "  host ray tracing, top level {small_gpu:#x} ({}) lacks {gone} of {big_gpu:#x}'s ({}) bottom levels: {}",
+                small.len(),
+                big.len(),
+                missing.join(", ")
+            );
+        }
+    }
+    // What each top level can name, so a setting that changes which casters a shadow
+    // trace reaches shows up as a top level built over fewer bottom levels, or fewer
+    // triangles. `rt_directional_shadows` at Medium and at High loses a character's hair
+    // shadow while the run reaches the same 57 render phases, binds the same two structure
+    // views and uses a wider (not narrower) instance mask per query - so what is left is
+    // what the title builds its sun-shadow top level over at each quality, and nothing in
+    // this report said so. Instances are the title's descriptors, 64 bytes one.
+    {
+        let map = map_read();
+        if let Some(map) = map.as_ref() {
+            let mut rows: Vec<(u64, u64, u64, u64)> = map
+                .values()
+                .filter(|s| s.top)
+                .map(|s| {
+                    let insts = s.range.as_ref().map_or(0, |r| r.len / 64);
+                    let named = s.ranges.as_ref().map_or(0, |v| v.len() as u64);
+                    let tris = s.ranges.as_ref().map_or(0, |v| v.iter().map(|r| r.triangles).sum());
+                    (s.gpu, insts, named, tris)
+                })
+                .collect();
+            rows.sort_by_key(|r| std::cmp::Reverse(r.3));
+            let rows: Vec<String> = rows
+                .iter()
+                .map(|(gpu, insts, named, tris)| {
+                    format!("{gpu:#x}: {insts} instances, {named} bottom levels, {tris} triangles")
+                })
+                .collect();
+            tracing::debug!("  host ray tracing, top levels as built: {}", rows.join(" | "));
+        }
+    }
     tracing::debug!(
         "  host ray tracing (tier {}.{}), per frame: builds {:.2}, updates {:.2}, top-level builds \
          {:.2} (the table of the bottom levels made again {:.2} times), rehydrates {:.2}, copies {:.2}, rehydrates in the range of the structure they replace {:.2}, packed index buffers decoded {:.2}, quantised \

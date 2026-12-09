@@ -230,6 +230,14 @@ Three rules a walk has to keep, each one paid for in a measured frame.
   feature is on. Unguarded, they are an atomic add per counter per wave into one
   cache line of one buffer: fourteen counters in `6d7fe7745ab9c6d8` came to over a
   million atomic adds a frame at full-screen glass, for numbers nothing prints.
+  Guarding the source is half the rule, because what ships is the container, and
+  a container's name says nothing about the flags that made it. So `build.rs`
+  records the flags of every container it writes, in `target/shader-replace.dxil-flags`
+  (beside the folder a package copies, not in it), and compiles again whatever the
+  record does not match. Without that, a `cargo check --features diagnostics` run
+  before a release leaves containers with the counters in, each newer than its
+  source, and the release build keeps and ships them: v0.45 did, and the glass dip
+  this rule was written against came back with no shader touched.
 
 Duplicating a descriptor handle or a `view_shifts` read across the body of a
 walk is not one of the costs, by the way: dxc commoned 21 of each down to the two
