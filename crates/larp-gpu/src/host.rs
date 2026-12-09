@@ -13802,7 +13802,30 @@ impl Batch {
         if let Some(moved) = self.refreshes.get(at) {
             self.index.insert(std::sync::Arc::as_ptr(&moved.shadow) as usize, at);
         }
+        debug_assert!(Self::lockstep(self), "flush_one: Batch's index out of step");
         Self::update(gathered);
+    }
+
+    /// Whether the two containers hold the same copies: [`Batch::entry`] is
+    /// the only way in (it inserts into both, or into neither),
+    /// [`Batch::flush_one`] takes one out of each and re-points the entry
+    /// `swap_remove` moved, and [`Batch::flush`] empties both. Host's own
+    /// reuse of a `Batch` across submissions empties both together
+    /// (`Host::submit`), and `Default` starts both empty.
+    ///
+    /// `flush`'s fast path and every index in `index` rest on this, so it is
+    /// asserted in `flush_one` and `flush`, where the two containers are
+    /// mutated apart, and tested in `batch_tests`.
+    #[cfg(any(debug_assertions, test))]
+    fn lockstep(&self) -> bool {
+        self.refreshes.is_empty() == self.index.is_empty()
+            && self.index.values().all(|&at| at < self.refreshes.len())
+            && (self.refreshes.is_empty()
+                || (0..self.refreshes.len()).all(|at| {
+                    self.index
+                        .get(&(std::sync::Arc::as_ptr(&self.refreshes[at].shadow) as usize))
+                        == Some(&at)
+                }))
     }
 
     /// Brings what was gathered for a copy up to date, timed.
@@ -13855,6 +13878,20 @@ impl Batch {
     }
 
     fn flush(&mut self) {
+        // Nothing gathered: nothing to ask the write watch about, nothing to
+        // spread over threads, and nothing whose cleared `index` could cost
+        // a walk of its whole capacity. `title_written` runs this at every
+        // title buffer copy of a list's steps, and most of those find the
+        // batch empty: one run moved 14,042 title copies a frame
+        // (`HostList::defer_copy`) for the sixty-odd copies a submission
+        // brings up to date (`WIDE_FROM`'s note), and `KEEP_BYTES` lets a
+        // `Batch`'s index keep 16,384 entries across a submission, so
+        // clearing it 14,000 times a frame walked a table with nothing in
+        // it. See `Batch::lockstep` for why testing `refreshes` covers both.
+        debug_assert!(Self::lockstep(self), "flush: Batch's index out of step");
+        if self.refreshes.is_empty() {
+            return;
+        }
         let _zone = larp_tracy::zone!("flush: refreshes");
         self.index.clear();
         let _phase = crate::vmcalls::enter(if self.refreshes.len() >= WIDE_FROM {
@@ -13922,6 +13959,235 @@ impl Batch {
         if ahead {
             crate::watch::ask_ahead_done();
         }
+    }
+}
+
+/// The batch's index bookkeeping: what `Batch::flush`'s empty fast path and
+/// every index in `Batch::index` rest on.
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+    use std::ffi::c_void;
+    use std::mem::offset_of;
+
+    /// The slots of the resource's own interface table.
+    const SLOTS: usize = size_of::<ID3D12Resource_Vtbl>() / size_of::<*const ()>();
+    const SLOT_QUERY: usize = 0;
+    const SLOT_ADD_REF: usize = 1;
+    const SLOT_RELEASE: usize = 2;
+    /// `Shadow::pieces` asks the buffer for its address on the card.
+    const SLOT_GPU_ADDRESS: usize =
+        offset_of!(ID3D12Resource_Vtbl, GetGPUVirtualAddress) / size_of::<*const ()>();
+    /// The address every mock copy reports; nothing reads through it.
+    const MOCK_GPU: u64 = 0x2000_0000;
+
+    /// A resource that only counts references. It backs a `Shadow` made by
+    /// `Shadow::pieces`, which marks the copy as the pieces' (`Shadow::drop`
+    /// returns at once) and as memory the GPU owns (`Shadow::update` and
+    /// `Shadow::take_exact` return at once): so `Batch::update`,
+    /// `Batch::flush_one` and `Batch::flush` do no work and read no memory
+    /// of a test's shadows, and only the bookkeeping is exercised.
+    #[repr(C)]
+    struct MockResource {
+        vtbl: *const [*const (); SLOTS],
+        refs: AtomicU32,
+    }
+
+    unsafe extern "system" fn query(
+        _: *mut c_void,
+        _: *const windows::core::GUID,
+        out: *mut *mut c_void,
+    ) -> windows::core::HRESULT {
+        if !out.is_null() {
+            unsafe { *out = std::ptr::null_mut() };
+        }
+        windows::Win32::Foundation::E_NOINTERFACE
+    }
+
+    unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+        unsafe { &*this.cast::<MockResource>() }.refs.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+        let left = unsafe { &*this.cast::<MockResource>() }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
+        if left == 0 {
+            // SAFETY: made by `Box::into_raw` in `shadow`, once per reference.
+            drop(unsafe { Box::from_raw(this.cast::<MockResource>()) });
+        }
+        left
+    }
+
+    unsafe extern "system" fn gpu_address(_: *mut c_void) -> u64 {
+        MOCK_GPU
+    }
+
+    /// Every other slot: no test here is meant to reach one. A panic in one
+    /// of these aborts the process (an `extern "system"` frame cannot
+    /// unwind), which is why they say what they are rather than return zero.
+    unsafe extern "system" fn unexpected(_: *mut c_void) -> usize {
+        unreachable!("a Batch test called a method of the mock resource")
+    }
+
+    const fn mock_vtbl() -> [*const (); SLOTS] {
+        let mut table = [unexpected as *const (); SLOTS];
+        table[SLOT_QUERY] = query as *const ();
+        table[SLOT_ADD_REF] = add_ref as *const ();
+        table[SLOT_RELEASE] = release as *const ();
+        table[SLOT_GPU_ADDRESS] = gpu_address as *const ();
+        table
+    }
+
+    #[repr(C)]
+    struct SyncVtbl([*const (); SLOTS]);
+    // SAFETY: a table of function pointers, never written.
+    unsafe impl Sync for SyncVtbl {}
+    static MOCK_VTBL: SyncVtbl = SyncVtbl(mock_vtbl());
+
+    /// A copy of `start + len` bytes of title memory the GPU owns: a key for
+    /// the batch's index, with nothing behind it.
+    fn shadow(start: u64, len: u64) -> std::sync::Arc<crate::shadow::Shadow> {
+        let raw = Box::into_raw(Box::new(MockResource {
+            vtbl: &raw const MOCK_VTBL.0,
+            refs: AtomicU32::new(1),
+        }));
+        // SAFETY: a COM object of ours whose first field is its method table;
+        // `from_raw` takes over the one reference `Box::into_raw` made.
+        let buffer = unsafe { ID3D12Resource::from_raw(raw.cast()) };
+        std::sync::Arc::new(crate::shadow::Shadow::pieces(buffer, start, len))
+    }
+
+    fn ask() -> Ask {
+        Ask::sized(Who::Vertex, 64)
+    }
+
+    fn key(shadow: &std::sync::Arc<crate::shadow::Shadow>) -> usize {
+        std::sync::Arc::as_ptr(shadow) as usize
+    }
+
+    /// `entry` is the only way into either container, and it grows both.
+    #[test]
+    fn adding_a_copy_grows_both_containers_together() {
+        let mut batch = Batch::default();
+        assert!(batch.lockstep());
+        for n in 0..5usize {
+            let at = 0x1_0000 + n * 0x1_0000;
+            batch.add(&shadow(at as u64, 0x1000), at, 0x40, ask());
+            assert!(batch.lockstep(), "out of step after the {n}th copy");
+        }
+        assert_eq!(batch.refreshes.len(), 5);
+        assert_eq!(batch.index.len(), 5);
+    }
+
+    /// A copy asked again takes no second entry: the index is what tells.
+    #[test]
+    fn one_copy_asked_twice_stays_one_entry() {
+        let mut batch = Batch::default();
+        let copy = shadow(0x1_0000, 0x1000);
+        batch.add(&copy, 0x1_0000, 0x40, ask());
+        batch.add(&copy, 0x1_0080, 0x40, ask());
+        batch.add_exact(&copy, 0x1_0040, 0x40, ask());
+        assert_eq!(batch.refreshes.len(), 1);
+        assert_eq!(batch.index.len(), 1);
+        assert_eq!(batch.index[&key(&copy)], 0);
+        assert!(batch.has(&copy));
+        assert!(batch.lockstep());
+    }
+
+    /// `flush_one` takes one entry out of each container and re-points the
+    /// entry `swap_remove` moved: without the re-point the index names
+    /// another copy's entry, and a later `entry` would update the wrong one.
+    #[test]
+    fn flushing_one_re_points_the_entry_that_moved() {
+        let (a, b, c) = (
+            shadow(0x1_0000, 0x1000),
+            shadow(0x2_0000, 0x1000),
+            shadow(0x3_0000, 0x1000),
+        );
+        let mut batch = Batch::default();
+        batch.add(&a, 0x1_0000, 0x40, ask());
+        batch.add(&b, 0x2_0000, 0x40, ask());
+        batch.add(&c, 0x3_0000, 0x40, ask());
+        assert_eq!(batch.index[&key(&a)], 0);
+        assert_eq!(batch.index[&key(&b)], 1);
+        assert_eq!(batch.index[&key(&c)], 2);
+
+        // The middle copy goes: the last entry takes its place.
+        batch.flush_one(&b);
+        assert_eq!(batch.refreshes.len(), 2);
+        assert_eq!(batch.index.len(), 2);
+        assert!(!batch.has(&b), "the flushed copy is out of both");
+        assert_eq!(batch.index[&key(&a)], 0, "the entry before the hole keeps its place");
+        assert_eq!(batch.index[&key(&c)], 1, "the entry that moved is re-pointed");
+        assert!(batch.lockstep());
+
+        // The last of what is left goes: nothing moves into its place.
+        batch.flush_one(&c);
+        assert_eq!(batch.refreshes.len(), 1);
+        assert_eq!(batch.index.len(), 1);
+        assert_eq!(batch.index[&key(&a)], 0);
+        assert!(batch.lockstep());
+
+        // A copy the batch never asked for changes neither container.
+        batch.flush_one(&b);
+        assert_eq!(batch.refreshes.len(), 1);
+        assert_eq!(batch.index.len(), 1);
+        assert!(batch.lockstep());
+    }
+
+    /// What the fast path rests on: an empty batch holds nothing in either
+    /// container, so returning early clears nothing that mattered.
+    #[test]
+    fn an_empty_batch_holds_nothing_in_either_container() {
+        let mut batch = Batch::default();
+        assert!(batch.lockstep());
+        batch.flush();
+        assert!(batch.refreshes.is_empty() && batch.index.is_empty());
+
+        let copy = shadow(0x1_0000, 0x1000);
+        batch.add(&copy, 0x1_0000, 0x40, ask());
+        batch.flush();
+        assert!(batch.refreshes.is_empty() && batch.index.is_empty(), "flush emptied both");
+        assert!(batch.lockstep());
+
+        // Again, now empty: the case the fast path takes, and inert.
+        batch.flush();
+        assert!(batch.lockstep());
+    }
+
+    /// The property the fast path claims, over interleaved operations: the
+    /// two containers are in step after every one of them. Kept below
+    /// `WIDE_FROM` so `flush` takes its serial branch and the test stays in
+    /// this thread.
+    #[test]
+    fn every_operation_keeps_the_containers_in_step() {
+        let mut seed = 0x5EED_CAFE_BABE_1234u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as usize
+        };
+        let copies: Vec<_> = (0..8).map(|n| shadow(0x1_0000 + n * 0x1_0000, 0x1000)).collect();
+        let mut batch = Batch::default();
+        for step in 0..400 {
+            match next() % 3 {
+                0 if batch.refreshes.len() < 3 => {
+                    let copy = &copies[next() % copies.len()];
+                    let at = 0x1_0000 + (next() % copies.len()) * 0x1_0000;
+                    if next() % 4 == 0 {
+                        batch.add_exact(copy, at, 0x40, ask());
+                    } else {
+                        batch.add(copy, at, 0x40, ask());
+                    }
+                }
+                1 => batch.flush_one(&copies[next() % copies.len()]),
+                _ => batch.flush(),
+            }
+            assert!(batch.lockstep(), "out of step after step {step}");
+            assert!(batch.refreshes.len() < WIDE_FROM, "the test kept flush serial");
+        }
+        batch.flush();
+        assert!(batch.lockstep());
     }
 }
 
