@@ -13,11 +13,140 @@
 //! master says: once the master is on, taking one feature out for a comparison run
 //! is one line, not a rebuild.
 
+use std::fmt::Write as _;
 use std::sync::OnceLock;
+
+/// The harvested switches, each named once so a gate and the listing cannot drift
+/// apart on a spelling.
+pub(crate) const DEFER_LISTS: &str = "LARP_DEFER_LISTS";
+pub(crate) const DEFER_BACKLOG: &str = "LARP_DEFER_BACKLOG";
+pub(crate) const COLD_SKIP: &str = "LARP_COLD_SKIP";
+pub(crate) const DIRTY_4K: &str = "LARP_DIRTY_4K";
+pub(crate) const CULL_FIRST: &str = "LARP_CULL_FIRST";
+pub(crate) const MIP_BIAS: &str = "LARP_MIP_BIAS";
+pub(crate) const THROTTLE_NV_COMPILER: &str = "LARP_THROTTLE_NV_COMPILER";
+pub(crate) const NV_COMPILER_PRIO: &str = "LARP_NV_COMPILER_PRIO";
+pub(crate) const PIPELINE_THROTTLE: &str = "LARP_PIPELINE_THROTTLE";
+pub(crate) const ARENA_KEEP: &str = "LARP_ARENA_KEEP";
+pub(crate) const HEAP_GAP: &str = "LARP_HEAP_GAP";
+
+/// One harvested switch: its name, what it does when it is on, and whether the
+/// fork runs it on without being asked. A count or a word (`LARP_ARENA_KEEP`,
+/// `LARP_MIP_BIAS`) is listed with the value its absence means.
+pub(crate) struct Feature {
+    pub(crate) name: &'static str,
+    pub(crate) default: &'static str,
+    pub(crate) what: &'static str,
+}
+
+/// Everything this fork took from the other, in the order a run would meet it.
+/// `larp harvest` prints this, and a gate that is not listed here is a gate nobody
+/// can find.
+pub(crate) const FEATURES: &[Feature] = &[
+    Feature {
+        name: DEFER_LISTS,
+        default: "off",
+        what: "value-only list calls (draws, dispatches) are written down for six workers of ours to translate",
+    },
+    Feature {
+        name: DEFER_BACKLOG,
+        default: "4096 calls",
+        what: "how far a list's stream may run ahead before the title runs its own call",
+    },
+    Feature {
+        name: COLD_SKIP,
+        default: "on",
+        what: "a shadow refresh passes over a 2 MiB chunk nothing has been written into",
+    },
+    Feature {
+        name: DIRTY_4K,
+        default: "on",
+        what: "a stale page the copy already holds takes only the 4 KiB sub-pages the kernel named",
+    },
+    Feature {
+        name: CULL_FIRST,
+        default: "on",
+        what: "the title's culling chain is never left out of the pipelines that get made",
+    },
+    Feature {
+        name: MIP_BIAS,
+        default: "off (the title's own bias)",
+        what: "samplers the title makes carry the render scale's mip bias (auto is NVIDIA's number)",
+    },
+    Feature {
+        name: THROTTLE_NV_COMPILER,
+        default: "off",
+        what: "the host's own shader-compile threads are put where the run's phase wants them",
+    },
+    Feature {
+        name: NV_COMPILER_PRIO,
+        default: "-1 (below normal)",
+        what: "where those threads go while the title is being played",
+    },
+    Feature {
+        name: PIPELINE_THROTTLE,
+        default: "on",
+        what: "pipeline compiles wait when Windows is short of commit headroom, instead of into the pagefile",
+    },
+    Feature {
+        name: ARENA_KEEP,
+        default: "256 MiB",
+        what: "idle upload arenas stay committed between loads instead of being made again",
+    },
+    Feature {
+        name: HEAP_GAP,
+        default: "2048 bytes",
+        what: "how far apart two fed-heap announcements may be and still become one copy",
+    },
+];
+
+/// What the switches in [`FEATURES`] would do in this environment: their own value
+/// if they have one, the master's on otherwise, and their own default with neither.
+/// For `larp harvest`, which is a report, so nothing here is cached.
+pub fn listing() -> String {
+    let master = asked_any();
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "harvest: {} features taken from the other fork; master switch {} = {}",
+        FEATURES.len(),
+        MASTER[0],
+        if master { "on" } else { "off (each feature's own default stands)" }
+    );
+    for f in FEATURES {
+        let said = std::env::var(f.name).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        let state = match said.as_deref() {
+            Some(said) => format!("{said} (its own variable)"),
+            None if master && !default_on(f.default) => "on (by the master)".to_string(),
+            None => format!("{} (default)", f.default),
+        };
+        let _ = writeln!(out, "  {:<26} {:<24} {}", f.name, state, f.what);
+    }
+    out
+}
+
+/// Whether a listed default means the feature runs without being asked, read from
+/// the words [`listing`] prints so the report and the gate cannot disagree about
+/// what "on" means.
+fn default_on(default: &str) -> bool {
+    default.starts_with("on")
+}
 
 /// The master switch's name. `LARP_HARVEST` is accepted for the same value, so the
 /// branch's own name works too.
 pub(crate) const MASTER: [&str; 2] = ["LARP_VODKA", "LARP_HARVEST"];
+
+/// Whether either master name is set to something that is not an off word, without
+/// caching: the report asks this outside any run.
+fn asked_any() -> bool {
+    MASTER.iter().any(|name| {
+        std::env::var(name)
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|said| !said.is_empty() && !off_word(said))
+    })
+}
 
 /// Whether the master asks for everything.
 pub(crate) fn master() -> bool {
@@ -148,7 +277,30 @@ static ON_BY_MASTER: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> = std::s
 
 #[cfg(test)]
 mod tests {
-    use super::{MASTER, decide, decide_level, off_word, on_word};
+    use super::{default_on, FEATURES, MASTER, decide, decide_level, off_word, on_word};
+
+    /// The listing is what a person runs an A/B from, so it has to be a table and
+    /// not a guess: every feature named once, every feature saying what it does, and
+    /// the state of one that has its own variable beating the master.
+    #[test]
+    fn the_listing_names_every_feature_once_and_says_what_it_does() {
+        assert!(!FEATURES.is_empty(), "the harvest has features to list");
+        for (i, f) in FEATURES.iter().enumerate() {
+            assert!(f.name.starts_with("LARP_"), "{} is not a switch name", f.name);
+            assert!(!f.what.is_empty(), "{} says nothing about what it does", f.name);
+            assert!(!f.default.is_empty(), "{} does not say its default", f.name);
+            assert!(
+                FEATURES.iter().skip(i + 1).all(|other| other.name != f.name),
+                "{} is listed twice",
+                f.name
+            );
+        }
+        assert!(default_on("on"), "a default that starts with on is on");
+        assert!(default_on("on (by the master)"));
+        assert!(!default_on("off"), "off is not on");
+        assert!(!default_on("256 MiB"), "a number is not on: it is a value");
+        assert!(!default_on("off (the title's own bias)"));
+    }
 
     /// The master's names, pinned: a run that turns the harvest on with a
     /// variable nobody reads would silently test the old behaviour.
