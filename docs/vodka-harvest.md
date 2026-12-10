@@ -32,6 +32,7 @@ stays a warning on the paper that ships.
 | **V-03** MXCSR FTZ+DAZ on every title thread | `67bad1de` | `LARP_DENORMALS=keep` vs unset — heard, not seen: listen late in a session |
 | **V-12** a voice stops re-walking its packet for every XMA frame | `c1045216` | none: the decode is asserted byte-identical, so there is nothing to turn off |
 | **V-23** the driver's own compile threads moved per phase | `b9b131e9` | `LARP_THROTTLE_NV_COMPILER=1` (their own measurement says off is safer — A/B decides) and `LARP_NV_COMPILER_PRIO` |
+| **V-11 (half)** display and system kept awake while the title runs | `6fbd60b8` | none — the claim is made where the player's window is made; the other half of `#96`/`#121` (exit when the window dies) is not in |
 
 Both are `Cache: NONE`, `cargo test -p larp-hle -p larp-gpu` green (378 + 594), diagnostics
 build clean, **not yet run in game** — which is what the A/B against `main` is for.
@@ -199,12 +200,13 @@ rather than on a grep.
   wait is a pacing change and the pacer was just reworked upstream (`#5629`, `#5673`).
 - **Cache:** NONE. **Risk:** med. **Effort:** S.
 
-### V-09 · `LARP_PIPELINE_WORKERS` (explicit worker count)
-- **Us, verified:** the commit-headroom guard is already ours (FAQ #1) along with
-  `LARP_HOST_RAM_FLOOR_MB`, `LARP_PIPELINE_BLOBS_MEMORY_MB`, `LARP_PIPELINE_WAIT_MS`;
-  what is missing is the explicit count beside the auto policy (`make.rs`'s worker sizing) —
-  a measurement lever more than a feature, but V-07/V-23/V-24 all need it.
-- **Cache:** NONE. **Risk:** low. **Effort:** S.
+### V-09 · ~~`LARP_PIPELINE_WORKERS`~~ — **already ours, under another name**
+The dry run said the explicit worker count was the gap. It is not:
+`worker_count()` (`pipeline/make.rs:2040-2058`) already reads `LARP_PRELOAD_THREADS`
+(or `LARP_PRELOAD_CPU`) and takes `low`, `medium`, `high`, `max` **or a plain number**,
+applied to both the steady and the hold count. Their `LARP_PIPELINE_WORKERS` is the same
+dial. Adding a second name for it is the env-var sprawl `AGENTS.md` refuses, so this
+closes with nothing to port — the name to use in §1 measurements is `LARP_PRELOAD_THREADS`.
 
 ### V-10 · Stall and crash forensics
 - **Them:** thread stacks captured at 20 s (before the title's 30 s watchdog),
@@ -455,9 +457,9 @@ Two facts from that material stay on the record because they are evidence, not f
 
 | Step | Items | Why here |
 | --- | --- | --- |
-| 1 | **V-07**, V-09 | two-line EcoQoS change + a worker lever; both make everything after measurable |
+| 1 | **V-07** (V-09 turned out to be `LARP_PRELOAD_THREADS`, already ours) | the two-line EcoQoS change; it makes everything after measurable |
 | 2 | **V-02**, V-03, V-12 | the audio/stutter block (our biggest user-facing gap, all with zero translator risk) |
-| 3 | V-01, V-10, V-11 | text and small diagnostics, no risk |
+| 3 | V-01, V-10, V-11 (half landed: the awake claim) | text and small diagnostics, no risk |
 | 4 | V-05, V-04, V-20 (`ARENA_KEEP`), V-26 (guard) | isolated, switch-off-able, each with its own number |
 | 5 | **V-17**, then V-18 | the shadow-journal and descriptor pair, on one profile |
 | 6 | V-23, V-24 | compiler throttling and build A/B |
