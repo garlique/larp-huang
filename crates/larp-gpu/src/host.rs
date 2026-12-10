@@ -18829,7 +18829,11 @@ impl Host {
     /// with the heap: the buffer's bytes are the heap's, so a further buffer
     /// placed in the heap shows the same bytes from another first byte
     /// ([`Host::uav_buffer_from`]), also one from below the buffer's.
-    /// Zeroed, as a committed buffer is: the heap is new and made zeroed.
+    /// The heap is new and made zeroed, but nothing should read that as a promise
+    /// about its contents: the Debug Layer says placed buffers' initial state is
+    /// ignored (`CreatePlacedResource: Ignoring InitialState ... effectively created
+    /// in COMMON`), and the only caller of this feeds its whole range up before
+    /// anything reads it (`crate::heapfeed::fill`), which is the real guarantee.
     /// The heap is counted in `pool` (`crate::hostmem`).
     /// The heap is the card's own memory, or - where `upload` - of the type the CPU
     /// writes too (`GPU_UPLOAD`), which is what lets a feed of the buffer skip the
