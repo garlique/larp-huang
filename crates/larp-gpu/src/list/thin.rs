@@ -168,6 +168,24 @@ pub(crate) fn up() -> bool {
     super::thin_pool::up()
 }
 
+impl Call {
+    /// The title objects this call carries a pointer to, and which therefore have
+    /// to be referenced for as long as the call waits: [`Stream::record`] takes the
+    /// references, [`Chunk::run_with`] gives them back, and nothing else touches
+    /// them - which is the point, since an entry point that had to remember would
+    /// be one entry point that could forget.
+    ///
+    /// A pointer that only names a number the draw state keeps (a descriptor
+    /// handle, a GPU address) is not one of these: there is no reference count on
+    /// the other side of it to hold.
+    pub(crate) fn pinned(&self) -> Vec<usize> {
+        match self {
+            Call::SetPipeline { pipeline } => vec![*pipeline],
+            _ => Vec::new(),
+        }
+    }
+}
+
 /// How many recorded calls a worker takes at a time: enough that the state lock is
 /// taken far less often than the calls, few enough that one long list cannot starve
 /// the others behind it in the queue.
@@ -238,7 +256,16 @@ impl Stream {
         if !Stream::accepts_more(held.len(), backlog_limit()) {
             return false;
         }
+        // (Read before the call is moved into the stream: a call that carries one
+        // of the title's objects is referenced here, under the lock and before the
+        // count publishes it, because a worker that claims the chunk the moment it
+        // is published must never be able to give back a reference nobody has
+        // taken yet.)
+        let pinned = call.pinned();
         held.push(call);
+        for object in pinned {
+            crate::pipeline::pin(object as *const crate::object::Object);
+        }
         self.recorded.fetch_add(1, Release);
         let pooled = self.pooled.load(Relaxed);
         drop(held);
@@ -347,6 +374,13 @@ impl Chunk {
         let _release = ReleaseClaim(&self.stream);
         for call in &self.calls {
             run(call);
+            // (The reference `record` took, given back once the call has been run,
+            // through the object's own release: if the title let go in the meantime
+            // this is the reference that ends it, which is what would have happened
+            // had it released after the call rather than before it.)
+            for object in call.pinned() {
+                crate::pipeline::unpin(object as *const crate::object::Object);
+            }
             ran += 1;
         }
         self.stream.done.fetch_add(ran, Release);
@@ -471,7 +505,11 @@ mod tests {
             Call::StencilRef { reference: 7 },
             Call::DepthBounds { min: 0.25, max: 1.0 },
             Call::Topology { topology: 3 },
-            Call::SetPipeline { pipeline: 0xdead_beef },
+            // (`SetPipelineState` sits out the round trip on purpose: accepting a
+            // call that carries one of the title's objects takes a reference to it,
+            // and a made-up address cannot support that - the test found this out by
+            // dereferencing one. What it carries, and what does not, is
+            // `only_a_call_with_an_object_in_it_holds_a_reference`.)
             Call::Constants {
                 compute: false,
                 slot: 2,
@@ -523,6 +561,25 @@ mod tests {
         assert_eq!(seen, calls.to_vec(), "in the title's order, unchanged");
         assert_eq!(stream.done.load(Relaxed), calls.len() as u64, "and counted as run");
         assert!(stream.is_settled(), "the stream is empty");
+    }
+
+    /// Which calls carry an object that can be freed out from under the replay, and
+    /// which only carry numbers. Pinning the latter would hold nothing and hide the
+    /// case that matters.
+    #[test]
+    fn only_a_call_with_an_object_in_it_holds_a_reference() {
+        assert_eq!(Call::SetPipeline { pipeline: 0x1234 }.pinned(), vec![0x1234usize]);
+        assert!(Call::Table { compute: false, slot: 1, handle: 0x9000 }.pinned().is_empty());
+        assert!(
+            Call::RootView { compute: false, slot: 1, address: 0x8000, size: 16 }.pinned().is_empty()
+        );
+        assert!(
+            Call::Draw { vertices: 3, instances: 1, first: 0, first_instance: 0 }.pinned().is_empty()
+        );
+        assert!(
+            Call::IndexBuffer { view: None }.pinned().is_empty(),
+            "a copied view is bytes, not a reference"
+        );
     }
 
     /// One list, one worker: a second claim of the same stream takes the rest only

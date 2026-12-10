@@ -2222,6 +2222,9 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
     // (Now, not at the replay: this is what starts the pipeline compiling, and a
     // bound-but-not-yet-drawn pipeline is worth a compile started at the bound.)
     crate::pipeline::bound(pipeline);
+    // (The reference held across the gap between this call and its replay is taken
+    // by the stream, from `Call::pinned`; the note that starts the pipeline
+    // compiling stays here, at the bind, deferred or not.)
     if crate::list::defer(this, crate::list::thin::Call::SetPipeline { pipeline: pipeline as usize })
     {
         return;
