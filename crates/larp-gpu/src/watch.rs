@@ -27,6 +27,80 @@ pub(crate) const PAGE: usize = 64 << 10;
 /// The kernel's page, the unit of its answers.
 const KERNEL_PAGE: usize = 4096;
 
+/// The distance between two entries of `GetWriteWatch`'s answer, as the kernel
+/// last reported it: 0 until it has answered once. Windows answers at the
+/// allocation granularity for memory committed as the title's is (64 KiB),
+/// sixteen times the 4 KiB of the kernel's own page, so sizing the answer by the
+/// smaller of the two reserves sixteen entries for every one the kernel can
+/// write - two megabytes of buffer, zeroed per ask, for a 64 MiB range, on the
+/// path every title buffer copy ends on.
+static GRANULARITY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// What `GetWriteWatch` says it reports one entry per, as this process last
+/// heard: 0 until it has answered once.
+fn reported() -> usize {
+    GRANULARITY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// What the kernel just said about the step of its own answer, remembered for
+/// the next ask.
+fn remember_granularity(granularity: u32) {
+    if granularity != 0 {
+        GRANULARITY.store(granularity as usize, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// How many entries the answer must hold for pages `[first, last)` at a step of
+/// `step` bytes (`0`: never heard of one, take the kernel's page), and whether
+/// that came from a report - which is the only way it can be too small, and
+/// [`ask_watched`] asks once more without it.
+fn room_for(first: usize, last: usize, step: usize) -> (usize, bool) {
+    let (step, by_report) = match step {
+        0 => (KERNEL_PAGE, false),
+        g => (g.max(KERNEL_PAGE), true),
+    };
+    (((last - first) * PAGE + step - 1) / step, by_report)
+}
+
+/// Asks the kernel to watch pages `[first, last)` of the journal, sized by what
+/// it last reported, and returns whether the ask failed.
+///
+/// One retry is the whole safety of the smaller buffer: if the answer needed
+/// more room than a reported step promised, the report was wrong for this range,
+/// so the report is forgotten and the ask is made again with the room every ask
+/// got before any report was believed. A second failure is the old failure - the
+/// caller falls back to the guards, exactly as it did before the buffer was
+/// ever sized by a report.
+fn ask_watched(
+    j: &mut Journal,
+    first: usize,
+    last: usize,
+    count: &mut usize,
+    granularity: &mut u32,
+    mut ask: impl FnMut(&mut Journal, &mut usize, &mut u32) -> bool,
+) -> bool {
+    let (room, by_report) = room_for(first, last, reported());
+    *count = room;
+    j.found.resize((*count).max(j.found.len()), 0);
+    if !ask(j, count, granularity) {
+        remember_granularity(*granularity);
+        return false;
+    }
+    if !by_report {
+        return true;
+    }
+    GRANULARITY.store(0, std::sync::atomic::Ordering::Relaxed);
+    *count = room_for(first, last, 0).0;
+    j.found.resize((*count).max(j.found.len()), 0);
+    let failed = ask(j, count, granularity);
+    if !failed {
+        // (Wider room, same report: the step it names now is one this buffer
+        // did hold, so the next ask may use it.)
+        remember_granularity(*granularity);
+    }
+    failed
+}
+
 struct Journal {
     /// Numbers the askings; 0 is "never".
     asked: u64,
@@ -385,26 +459,27 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
     let _zone = larp_tracy::zone!("write watch: GetWriteWatch over the asked run");
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
-    let mut count = (last - first) * PAGE / KERNEL_PAGE;
-    j.found.resize(count.max(j.found.len()), 0);
+    let mut count = 0;
     let mut granularity = 0;
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
-    // SAFETY: the answer buffer holds `count` entries.
-    let failed = crate::vmcalls::timed(
-        || unsafe {
-            crate::record_stats::watch();
-            GetWriteWatch(
-                WRITE_WATCH_FLAG_RESET,
-                (first * PAGE) as *const _,
-                (last - first) * PAGE,
-                j.found.as_mut_ptr().cast(),
-                &mut count,
-                &mut granularity,
-            )
-        },
-        |r| if *r == 0 { crate::vmcalls::Vm::Watch } else { crate::vmcalls::Vm::WatchFailed },
-    ) != 0;
+    // SAFETY: the answer buffer holds `count` entries, which [`ask_watched`] sizes.
+    let failed = ask_watched(j, first, last, &mut count, &mut granularity, |j, count, granularity| {
+        crate::vmcalls::timed(
+            || unsafe {
+                crate::record_stats::watch();
+                GetWriteWatch(
+                    WRITE_WATCH_FLAG_RESET,
+                    (first * PAGE) as *const _,
+                    (last - first) * PAGE,
+                    j.found.as_mut_ptr().cast(),
+                    count,
+                    granularity,
+                )
+            },
+            |r| if *r == 0 { crate::vmcalls::Vm::Watch } else { crate::vmcalls::Vm::WatchFailed },
+        ) != 0
+    });
     #[cfg(feature = "diagnostics")]
     calls::note(0, first, last, failed);
     if failed {
@@ -485,8 +560,7 @@ pub(crate) fn writes_into(start: usize, end: usize, out: &mut Vec<(usize, u64)>)
     if let Some(asked) = writes_ahead_into(j, first, last, out) {
         return Some(asked);
     }
-    let mut count = (last - first) * PAGE / KERNEL_PAGE;
-    j.found.resize(count.max(j.found.len()), 0);
+    let mut count = 0;
     let mut granularity = 0;
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
@@ -495,21 +569,24 @@ pub(crate) fn writes_into(start: usize, end: usize, out: &mut Vec<(usize, u64)>)
     if view {
         crate::vmcalls::spared();
     }
-    // SAFETY: the answer buffer holds `count` entries.
-    let failed = view || crate::vmcalls::timed(
-        || unsafe {
-            crate::record_stats::watch();
-            GetWriteWatch(
-                WRITE_WATCH_FLAG_RESET,
-                (first * PAGE) as *const _,
-                (last - first) * PAGE,
-                j.found.as_mut_ptr().cast(),
-                &mut count,
-                &mut granularity,
-            )
-        },
-        |r| if *r == 0 { crate::vmcalls::Vm::Watch } else { crate::vmcalls::Vm::WatchFailed },
-    ) != 0;
+    // SAFETY: the answer buffer holds `count` entries, which [`ask_watched`] sizes.
+    let failed = view
+        || ask_watched(j, first, last, &mut count, &mut granularity, |j, count, granularity| {
+            crate::vmcalls::timed(
+                || unsafe {
+                    crate::record_stats::watch();
+                    GetWriteWatch(
+                        WRITE_WATCH_FLAG_RESET,
+                        (first * PAGE) as *const _,
+                        (last - first) * PAGE,
+                        j.found.as_mut_ptr().cast(),
+                        count,
+                        granularity,
+                    )
+                },
+                |r| if *r == 0 { crate::vmcalls::Vm::Watch } else { crate::vmcalls::Vm::WatchFailed },
+            ) != 0
+        });
     #[cfg(feature = "diagnostics")]
     if !view {
         calls::note(1, first, last, failed);
@@ -2207,6 +2284,98 @@ pub(crate) mod calls {
 
 #[cfg(test)]
 mod tests {
+    /// The answer's room, in entries: sixteen per console page while the kernel
+    /// has never reported a step (what every ask reserved before any report was
+    /// believed), one per console page at the allocation granularity it answers
+    /// at for memory committed like the title's - and never finer than the
+    /// kernel's own page, whatever a report claims.
+    #[test]
+    fn the_answer_is_sized_by_the_step_the_kernel_reports() {
+        // (Pages, not bytes: 8 console pages of range.)
+        let (worst, by_report) = room_for(0, 8, 0);
+        assert_eq!(worst, 8 * PAGE / KERNEL_PAGE, "never heard of a step");
+        assert!(!by_report, "and so nothing to be wrong about");
+        let (one, by_report) = room_for(0, 8, PAGE);
+        assert_eq!(one, 8, "one entry per console page at its own granularity");
+        assert!(by_report, "a reported step can be too small, and is retried");
+        assert_eq!(
+            room_for(0, 8, KERNEL_PAGE).0,
+            room_for(0, 8, 0).0,
+            "the kernel's page is the worst case either way"
+        );
+        assert_eq!(
+            room_for(0, 8, KERNEL_PAGE / 16).0,
+            room_for(0, 8, 0).0,
+            "a step finer than the kernel's page is not believed"
+        );
+        assert_eq!(room_for(0, 3, PAGE).0, 3, "three pages, three entries");
+        assert_eq!(
+            room_for(0, 3, PAGE * 4).0,
+            1,
+            "a range shorter than one step still holds one entry"
+        );
+    }
+
+    /// The retry is what makes the smaller buffer safe. A report is only ever
+    /// believed after an ask that named it, so: the first ask of a run is sized
+    /// the way every ask used to be; the report it hands back sizes the next; and
+    /// if that next one turns out to have needed more room, it is asked again
+    /// wide - twice in total, never three times, and the second failure is the
+    /// old failure that sends the caller to the guards.
+    #[test]
+    fn a_report_too_small_costs_one_wider_ask_and_nothing_else() {
+        GRANULARITY.store(0, std::sync::atomic::Ordering::Relaxed);
+        let mut j = Journal {
+            asked: 0,
+            written: BTreeMap::new(),
+            found: Vec::new(),
+            ahead: Vec::new(),
+            ahead_asked: 0,
+            kept: false,
+        };
+        let (mut count, mut granularity) = (0, 0u32);
+        let mut sized: Vec<usize> = Vec::new();
+
+        // The first ask: worst-case room, and it reports the allocation
+        // granularity, which every later ask is sized by.
+        let failed = ask_watched(&mut j, 0, 8, &mut count, &mut granularity, |_j, c, g| {
+            sized.push(*c);
+            *g = PAGE as u32;
+            false
+        });
+        assert!(!failed);
+        assert_eq!(sized, vec![room_for(0, 8, 0).0], "the first ask is the wide one");
+        assert_eq!(reported(), PAGE, "and its step is believed from now on");
+
+        // The next ask is sized by that report, fails for want of room, and is
+        // asked again wide - and answers.
+        sized.clear();
+        let failed = ask_watched(&mut j, 0, 8, &mut count, &mut granularity, |_j, c, g| {
+            sized.push(*c);
+            *g = PAGE as u32;
+            sized.len() == 1 // the report-sized ask is the one out of room
+        });
+        assert!(!failed, "the retry answered");
+        assert_eq!(
+            sized,
+            vec![room_for(0, 8, PAGE).0, room_for(0, 8, 0).0],
+            "report-sized first, then the worst case; two asks, not three"
+        );
+        assert_eq!(reported(), PAGE, "and the step is believed again after it");
+
+        // A failure with no report to blame is one ask, and the guards: exactly
+        // what it was before the answer was ever sized by a step.
+        GRANULARITY.store(0, std::sync::atomic::Ordering::Relaxed);
+        sized.clear();
+        let failed = ask_watched(&mut j, 0, 8, &mut count, &mut granularity, |_j, c, _g| {
+            sized.push(*c);
+            true
+        });
+        assert!(failed, "still a failure");
+        assert_eq!(sized.len(), 1, "asked once, with nothing reported to retry");
+        GRANULARITY.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
     use super::*;
 
     fn empty_guards() -> Guards {

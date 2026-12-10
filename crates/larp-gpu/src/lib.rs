@@ -96,7 +96,7 @@ mod halves;
 pub mod hdr;
 pub(crate) mod hudless;
 mod host;
-mod nvapi;
+pub mod nvapi;
 mod nvcompiler;
 mod indirect;
 pub mod list;
