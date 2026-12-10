@@ -550,6 +550,36 @@ mod tests {
 
     /// A stream that is asked to hold more than its backlog stops taking calls: the
     /// title runs the call itself. Growing without bound while a worker is behind
+    /// The rule that keeps a waiting thread from waiting on work nobody promised:
+    /// `settle` takes the next chunk itself when no worker has claimed the stream,
+    /// and a second caller waiting on the same stream finds the calls gone rather
+    /// than spinning. No pool is running in this test at all - an unpooled stream is
+    /// the worst case, and the worst case is the one that would deadlock.
+    #[test]
+    fn a_waiting_thread_takes_the_calls_nobody_claimed() {
+        let stream = Arc::new(unpooled());
+        for i in 0..(CHUNK as u64 + 5) {
+            assert!(stream.record(Call::DispatchMesh { x: i as u32 }));
+        }
+        assert_eq!(stream.pending(), CHUNK as u64 + 5, "nothing claimed yet");
+
+        // (Nobody else is going to run them: the waiter runs them, all of them.)
+        stream.settle();
+        assert_eq!(stream.pending(), 0, "the waiter drained the stream itself");
+        assert!(stream.is_settled());
+
+        // (And settling an empty stream is a no-op, not a wait: the second caller
+        // above would otherwise hang here.)
+        stream.settle();
+        assert_eq!(stream.done.load(Relaxed), CHUNK as u64 + 5, "nothing extra ran");
+
+        // (Calls written down after a settle are a new debt: the next settle pays
+        // them too, so the wait is never satisfied by work from before it asked.)
+        assert!(stream.record(Call::DispatchMesh { x: 99 }));
+        stream.settle();
+        assert_eq!(stream.done.load(Relaxed), CHUNK as u64 + 6);
+    }
+
     /// would turn a stall into an out-of-memory, and the point is a shorter wait.
     #[test]
     fn a_stream_that_falls_behind_refuses_more_calls() {
