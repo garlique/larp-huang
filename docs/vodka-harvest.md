@@ -281,9 +281,8 @@ an RTV/DSV handle list and a root-32-bit-constant span each get a byte copy appe
 to the stream, which is what lets the pointer-taking calls join; (2) `SetPipelineState`
 after resolving the title object to its host pipeline at record time (the object itself
 could be released before our thread runs the call); (3) `adapt`-style policy on which
-lists are worth deferring (a list with three calls is a loss); (4) the workers' priority
-relative to the title's recorders, which needs the pipeline module's worker-priority
-helpers made visible rather than copied.
+lists are worth deferring (a list with three calls is a loss); (4) done: the translate threads run below the title's recorders
+(`pipeline::set_own_below_normal`, the helper the pipeline workers already used).
 
 ### The original V-14 note
 - **Them:** `list/thin.rs` (1677) + `thin/adapt.rs`: a title list call only appends its

@@ -964,6 +964,7 @@ mod created;
 pub(crate) mod host;
 mod known;
 mod make;
+pub(crate) use make::set_own_below_normal;
 mod manifest;
 pub(crate) mod samplers;
 

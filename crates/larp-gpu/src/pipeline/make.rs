@@ -2421,6 +2421,14 @@ fn set_own_thread_priority(normal: bool) -> bool {
     unsafe { SetThreadPriority(GetCurrentThread(), priority) != 0 }
 }
 
+/// Puts the calling thread below the title's own: what the pipeline workers do
+/// while the title is being played, and what the translate threads of
+/// [`crate::list::thin_pool`] do, because that work would otherwise have happened
+/// on a title thread and taking a core from the title's frame is not a win.
+pub(crate) fn set_own_below_normal() {
+    set_own_thread_priority(false);
+}
+
 /// Keeps worker `i`'s thread handle for [`boost_maker`] (on the worker's own thread).
 fn register_worker(i: usize) {
     use windows_sys::Win32::Foundation::{DuplicateHandle, HANDLE};

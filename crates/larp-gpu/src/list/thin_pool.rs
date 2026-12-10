@@ -107,6 +107,9 @@ fn start_once() {
 }
 
 fn worker() {
+    // Below the title's recording threads for the whole run: these threads exist to
+    // take work off them, not to compete with them for a core.
+    crate::pipeline::set_own_below_normal();
     let q = queue();
     loop {
         let token = {
@@ -125,9 +128,6 @@ fn worker() {
         let began = std::time::Instant::now();
         let len = chunk.len();
         CLAIMED.fetch_add(1, Relaxed);
-        // (Below the title's own recording threads is where this work belongs, but
-        // the layer's worker-priority helpers are private to the pipeline module;
-        // the A/B runs at inherited priority until that is wired deliberately.)
         chunk.run_with(|call| run_at(token.list, call));
         WORK_US.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
         RAN.fetch_add(len as u64, Relaxed);
