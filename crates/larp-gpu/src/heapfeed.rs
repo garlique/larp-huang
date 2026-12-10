@@ -462,6 +462,21 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
             );
         }
         feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
+        // What the copies queued below cost, and whether they could be skipped
+        // altogether: a buffer in the card's memory that the CPU writes is the
+        // whole of an in-place feed (Vespera's `LARP_FED_IN_PLACE`, which takes
+        // the heap's copies from thousands a frame to none). Said once, here, so
+        // a report says whether that is even open on this card before anyone
+        // measures what it would win.
+        if let Some(host) = crate::host::host() {
+            let (start_mib, ways) = ((end - start) as u64 >> 20, host.maps_card_memory());
+            tracing::info!(
+                mib = start_mib,
+                cpu_mapped_card_memory = ways,
+                "fed graphics heap: an in-place feed (no copies a frame) {}",
+                if ways { "is open on this card" } else { "is not open here: no card memory the CPU maps" }
+            );
+        }
         // (Before the range: a caller that finds the range finds the copy.)
         let _ = FED.set(shadow.clone());
         RANGE[0].store(start as u64, Ordering::Release);
@@ -1643,14 +1658,18 @@ pub(crate) fn line(frames: f64) {
         Event::Layer,
     ]
     .map(e);
+    // Of `c`, not of the counters: `line` has already taken them.
+    let all: u64 = c[..2 * EVENTS].iter().sum();
     tracing::debug!(
-        "the fed graphics heap per frame: copies queued (MB) at cache write-backs {:.1} ({:.2}), the frame heaps' flip \
+        "the fed graphics heap per frame: {:.1} copies queued in all ({:.2} MB); by cause, cache write-backs {:.1} ({:.2}), the frame heaps' flip \
          {:.1} ({:.2}), transient releases {:.1} ({:.2}), transient kicks {:.1} ({:.2}), retired transient pages still held at an \
          enqueue {:.1} ({:.2}), the material constants {:.1} \
          ({:.2}), the record pool {:.1} ({:.2}), views' instance lists {:.1} ({:.2}), writes of ours {:.1} ({:.2}); ranges refused in the card's own \
          memory {:.2} ({:.3} MB), dropped before \
          the card buffer was made {:.2} ({:.3} MB); the feed's lock held by announcements {:.0} microseconds; reads of \
          title memory that faulted {:.2}",
+        n(all),
+        mb(all),
         w.0,
         w.1,
         f.0,

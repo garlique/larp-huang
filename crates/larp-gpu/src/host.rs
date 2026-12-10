@@ -18545,6 +18545,27 @@ impl Host {
         self.card_mapped_buffer_as(pool, size, false)
     }
 
+    /// Whether a buffer in the card's memory that the CPU writes is to be had here at
+    /// all, asked without making one: what feeding the graphics heap in place would
+    /// need (`crate::heapfeed`, Vespera's `LARP_FED_IN_PLACE`). The two questions are
+    /// the ones [`Host::card_mapped_buffer_as`] asks below, in the same order, so a
+    /// false here and a `None` there agree; when that one grows a cache of its own,
+    /// this reads that instead of asking again.
+    pub(crate) fn maps_card_memory(&self) -> bool {
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+        // SAFETY: a plain query into a struct of its size.
+        let asked = unsafe {
+            self.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS16,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            )
+        };
+        (asked.is_ok() && options.GPUUploadHeapSupported.as_bool())
+            || (self.is_discrete_nvidia()
+                && crate::nvapi::cpu_visible_vidmem(&self.device)
+                    .is_some_and(crate::nvapi::has_expanded_bar))
+    }
     /// [`Host::card_mapped_buffer`], with `uav` one shaders may also write
     /// (unordered access). Uses `D3D12_HEAP_TYPE_GPU_UPLOAD` when advertised,
     /// or opt-in NVAPI CPU-visible VRAM (`nvapi_cvv = on` / `LARP_CVV=1`) on
