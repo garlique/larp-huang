@@ -204,12 +204,19 @@ fn q3_probes() -> (i32, i32, f32) {
     })
 }
 
-/// `LARP_RT_EXPERIMENTAL`: `1` on, `0` off; unset, on with a tuning preset (as before the split).
+/// `LARP_RT_EXPERIMENTAL`: `1` on, `0` off.
+///
+/// Off unless asked for here, where that fork turns it on with any tuning preset:
+/// full-resolution Q3 is the expensive half (32-pixel screen probes, sixteen times
+/// the raw tier's tiles) and, on the run where it was on by default, the session
+/// also produced 42 `regions` errors from the layer's own view-heap window reads
+/// and a Windows commit-headroom warning - neither of which appeared in three
+/// earlier runs without it. The tuning and the fault fixes stay on without it.
 fn experimental_asked() -> bool {
     match std::env::var("LARP_RT_EXPERIMENTAL").as_deref().map(str::trim) {
         Ok("1" | "on") => true,
         Ok("0" | "off") => false,
-        _ => mode() != 0,
+        _ => false,
     }
 }
 
