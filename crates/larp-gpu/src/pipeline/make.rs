@@ -1682,11 +1682,12 @@ fn progress() {
             // play). It repeats itself at most every five seconds, so a tick that
             // changes nothing costs a load.
             crate::nvcompiler::sweep(holding_input());
-            if (keep_graphics_pipelines() || keep_drawn_pipelines_enabled())
+            if (keep_graphics_pipelines() || keep_drawn_pipelines_enabled() || throttle_asked())
                 && last_commit_sample.elapsed() >= COMMIT_SAMPLE_INTERVAL
             {
                 last_commit_sample = Instant::now();
                 if let Some(commit) = SystemCommit::sample() {
+                    note_throttled(commit.headroom());
                     if keep_graphics_pipelines() {
                         let low = commit.headroom() < LOW_COMMIT_HEADROOM_BYTES;
                         if low && !commit_warning_active {
@@ -2139,6 +2140,83 @@ fn worker_stack() -> Option<usize> {
     }
 }
 
+/// Whether the pipeline workers stop taking new compiles while Windows is short
+/// of commit headroom (`LARP_PIPELINE_THROTTLE=0` makes them go on anyway).
+///
+/// A driver compile is not cheap with its own memory: the working set of the
+/// concurrent compiles [`memory_cap`] counts out is what pushes a 16 or 32 GiB PC
+/// into the pagefile, and past that into `os error 1455` - "The paging file is
+/// too small for this operation to complete" - which kills the run in the middle
+/// of a load screen with everything on disk intact. Those compiles are also the
+/// slowest thing to redo, so a worker that dies taking one out makes the load
+/// longer *and* risks the run. Pausing costs seconds of a load that is already
+/// happening; continuing costs the run.
+fn throttle_asked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_throttle(std::env::var("LARP_PIPELINE_THROTTLE").ok().as_deref()))
+}
+
+/// `LARP_PIPELINE_THROTTLE` as read from `value`: on unless the off words say
+/// otherwise; anything that is not a word is on, with a line, because the default
+/// is the one that does not lose a run.
+fn parse_throttle(value: Option<&str>) -> bool {
+    let Some(raw) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return true;
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" => false,
+        "1" | "on" | "true" | "yes" => true,
+        said => {
+            tracing::warn!(said, "LARP_PIPELINE_THROTTLE: not a switch word; throttling the workers anyway");
+            true
+        }
+    }
+}
+
+/// Whether the headroom Windows reports is too little for another compile to be
+/// worth starting: the same floor [`keep_graphics_pipelines`] warns at, used here
+/// as a brake rather than a warning.
+fn throttled_by(headroom: u64) -> bool {
+    headroom < LOW_COMMIT_HEADROOM_BYTES
+}
+
+/// Set while the PC is short of headroom; read by every worker before it takes
+/// the next pipeline.
+static THROTTLED: AtomicBool = AtomicBool::new(false);
+
+/// How many times a worker gave a compile back rather than take it while the PC
+/// was short: the number that says the brake bit, and how often.
+static PAUSED: AtomicU64 = AtomicU64::new(0);
+
+/// How long a throttled worker waits before looking again: long enough that the
+/// wait is not a spin, short enough that headroom coming back is noticed in the
+/// same breath rather than the next load.
+const THROTTLE_PAUSE: Duration = Duration::from_millis(250);
+
+/// Records what the commit sample says, and says once each way when the brake
+/// goes on and off: a load that takes longer than usual should be able to say
+/// why it did.
+fn note_throttled(headroom: u64) {
+    let low = throttled_by(headroom);
+    let was = THROTTLED.swap(low, Ordering::Relaxed);
+    if was == low {
+        return;
+    }
+    let paused = PAUSED.load(Ordering::Relaxed);
+    match low {
+        true => tracing::info!(
+            headroom_mib = headroom >> 20,
+            floor_mib = LOW_COMMIT_HEADROOM_BYTES >> 20,
+            "host pipeline workers: the PC is short of commit headroom, compiles wait (LARP_PIPELINE_THROTTLE=0 makes them go on)"
+        ),
+        false => tracing::info!(
+            headroom_mib = headroom >> 20,
+            paused,
+            "host pipeline workers: headroom back, compiles go on"
+        ),
+    }
+}
+
 /// Starts the workers ([`worker_count`]) on first use.
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
@@ -2166,6 +2244,14 @@ fn workers() -> bool {
                             QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(i);
                             WORKERS.fetch_sub(1, Ordering::Relaxed);
                             return;
+                        }
+                        // Short of commit headroom: another compile is the thing
+                        // that turns a slow load into a dead run, so this one
+                        // waits for the memory instead of taking it ([`THROTTLED`]).
+                        if throttle_asked() && THROTTLED.load(Ordering::Relaxed) {
+                            PAUSED.fetch_add(1, Ordering::Relaxed);
+                            std::thread::sleep(THROTTLE_PAUSE);
+                            continue;
                         }
                         let asked = Instant::now();
                         let p = next(i);
@@ -2685,6 +2771,24 @@ fn flushed(queued: u64, waited: Duration, limit: Duration) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// The brake is on by default and the off word has to be an off word: a
+    /// value nobody meant (an empty `set LARP_PIPELINE_THROTTLE=` from cmd, a
+    /// typo) keeps the behaviour that does not lose a run.
+    #[test]
+    fn the_commit_brake_is_asked_for_to_be_taken_away() {
+        assert!(parse_throttle(None), "unset: the workers wait");
+        assert!(parse_throttle(Some("")), "empty is as unset");
+        assert!(parse_throttle(Some(" on ")), "the on words, as every switch reads them");
+        assert!(parse_throttle(Some("yes")));
+        assert!(parse_throttle(Some("nonsense")), "a value nobody meant keeps the brake");
+        assert!(!parse_throttle(Some("0")));
+        assert!(!parse_throttle(Some("OFF")));
+        assert!(!parse_throttle(Some("no")));
+        assert!(throttled_by(LOW_COMMIT_HEADROOM_BYTES - 1), "one byte under the floor brakes");
+        assert!(!throttled_by(LOW_COMMIT_HEADROOM_BYTES), "at the floor it does not");
+        assert!(!throttled_by(u64::MAX), "a PC with room compiles");
+    }
+
     use super::*;
 
     #[test]
