@@ -3066,3 +3066,203 @@ mod card_time_tests {
         assert_eq!(ran_in_order(sent.into_iter(), 2), [0usize; 0]);
     }
 }
+
+
+// From rickestrickster's bandaid fork (GPL-3.0-or-later): the double-precision view frame
+// DLSS Ray Reconstruction needs beyond what the generators take, and the GPU-side camera it
+// can report back. Built on this tree's own `Camera`, `View`, `M4`, `mul` and `single` - the
+// rest of his block was already ours.
+#[derive(Clone, Copy)]
+pub(crate) struct ViewFrame {
+    pub world_to_view: [[f32; 4]; 4],
+    pub view_to_clip: [[f32; 4]; 4],
+    pub cam_right: [f32; 3],
+    pub cam_up: [f32; 3],
+    pub cam_back: [f32; 3],
+    pub inv_sx: f32,
+    pub inv_sy: f32,
+    pub near: f32,
+    pub far: f32,
+    pub depth_inverted: bool,
+    cam_pos: [f64; 3],
+    from_world_f64: M4,
+    to_clip_f64: M4,
+}
+
+impl ViewFrame {
+    pub(crate) fn cam_rel_to_prev_clip(&self, prev: &ViewFrame) -> [[f32; 4]; 4] {
+        let d = [
+            self.cam_pos[0] - prev.cam_pos[0],
+            self.cam_pos[1] - prev.cam_pos[1],
+            self.cam_pos[2] - prev.cam_pos[2],
+        ];
+        let pf = &prev.from_world_f64;
+        let rel_to_prev_view: M4 = [
+            [pf[0][0], pf[0][1], pf[0][2], 0.0],
+            [pf[1][0], pf[1][1], pf[1][2], 0.0],
+            [pf[2][0], pf[2][1], pf[2][2], 0.0],
+            [
+                d[0] * pf[0][0] + d[1] * pf[1][0] + d[2] * pf[2][0],
+                d[0] * pf[0][1] + d[1] * pf[1][1] + d[2] * pf[2][1],
+                d[0] * pf[0][2] + d[1] * pf[1][2] + d[2] * pf[2][2],
+                1.0,
+            ],
+        ];
+        single(&mul(&rel_to_prev_view, &prev.to_clip_f64))
+    }
+
+    pub(crate) fn cam_pos(&self) -> [f64; 3] {
+        self.cam_pos
+    }
+
+    pub(crate) fn with_gpu_camera_origin(
+        &self,
+        gpu: &GpuCameraOverride,
+        origin: [f64; 3],
+    ) -> (Self, f64) {
+        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let cpu_r = [f64::from(self.cam_right[0]), f64::from(self.cam_right[1]), f64::from(self.cam_right[2])];
+        let cpu_u = [f64::from(self.cam_up[0]), f64::from(self.cam_up[1]), f64::from(self.cam_up[2])];
+        let cpu_b = [f64::from(self.cam_back[0]), f64::from(self.cam_back[1]), f64::from(self.cam_back[2])];
+        let align_min = dot(gpu.right, cpu_r).min(dot(gpu.up, cpu_u)).min(dot(gpu.back, cpu_b));
+        let at = origin;
+        let (right, up, back) = (gpu.right, gpu.up, gpu.back);
+        let sx = 1.0 / gpu.inv_sx;
+        let sy = 1.0 / gpu.inv_sy;
+        let (near, far) = (f64::from(self.near), f64::from(self.far));
+        let mut from_world = [
+            [right[0], up[0], back[0], 0.0],
+            [right[1], up[1], back[1], 0.0],
+            [right[2], up[2], back[2], 0.0],
+            [-dot(at, right), -dot(at, up), -dot(at, back), 1.0],
+        ];
+        static USE_RH: OnceLock<bool> = OnceLock::new();
+        let use_rh = *USE_RH.get_or_init(|| std::env::var("LARP_DLSS_RR_RH").as_deref() == Ok("1"));
+        let to_clip = if use_rh {
+            let (a, b) = if self.depth_inverted {
+                (near / (far - near), near * far / (far - near))
+            } else {
+                (far / (near - far), near * far / (near - far))
+            };
+            [[sx, 0.0, 0.0, 0.0], [0.0, sy, 0.0, 0.0], [0.0, 0.0, a, -1.0], [0.0, 0.0, b, 0.0]]
+        } else {
+            for row in &mut from_world {
+                row[2] = -row[2];
+            }
+            let (a, b) = if self.depth_inverted {
+                (-near / (far - near), near * far / (far - near))
+            } else {
+                (far / (far - near), -near * far / (far - near))
+            };
+            [[sx, 0.0, 0.0, 0.0], [0.0, sy, 0.0, 0.0], [0.0, 0.0, a, 1.0], [0.0, 0.0, b, 0.0]]
+        };
+        (
+            Self {
+                world_to_view: single(&from_world),
+                view_to_clip: single(&to_clip),
+                cam_right: [right[0] as f32, right[1] as f32, right[2] as f32],
+                cam_up: [up[0] as f32, up[1] as f32, up[2] as f32],
+                cam_back: [back[0] as f32, back[1] as f32, back[2] as f32],
+                inv_sx: gpu.inv_sx as f32,
+                inv_sy: gpu.inv_sy as f32,
+                near: self.near,
+                far: self.far,
+                depth_inverted: self.depth_inverted,
+                cam_pos: at,
+                from_world_f64: from_world,
+                to_clip_f64: to_clip,
+            },
+            align_min,
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GpuCameraOverride {
+    pub right: [f64; 3],
+    pub up: [f64; 3],
+    pub back: [f64; 3],
+    pub inv_sx: f64,
+    pub inv_sy: f64,
+    pub delta_pos: Option<[f64; 3]>,
+}
+
+pub(crate) fn current_view_frame(
+    planes: [f32; 2],
+    fov: f32,
+    depth_inverted: bool,
+    render: [u32; 2],
+) -> Option<ViewFrame> {
+    let camera = CAMERA_SOURCE.get()?()?;
+    let view = View::of_dispatch(&camera, planes, fov, depth_inverted)?;
+    let aspect = if render[0] > 0 && render[1] > 0 {
+        f64::from(render[0]) / f64::from(render[1])
+    } else {
+        f64::from(view.aspect)
+    };
+    let fov_f64 = f64::from(view.fov);
+    let sy = 1.0 / (fov_f64 * 0.5).tan();
+    let sx = sy / aspect;
+    let (near, far) = (f64::from(view.near), f64::from(view.far));
+    static USE_RH: OnceLock<bool> = OnceLock::new();
+    let use_rh = *USE_RH.get_or_init(|| std::env::var("LARP_DLSS_RR_RH").as_deref() == Ok("1"));
+    let (from_world, to_clip) = if use_rh {
+        let (a, b) = if depth_inverted {
+            (near / (far - near), near * far / (far - near))
+        } else {
+            (far / (near - far), near * far / (near - far))
+        };
+        let tc = [[sx, 0.0, 0.0, 0.0], [0.0, sy, 0.0, 0.0], [0.0, 0.0, a, -1.0], [0.0, 0.0, b, 0.0]];
+        (view.from_world, tc)
+    } else {
+        let mut fw = view.from_world;
+        for row in &mut fw {
+            row[2] = -row[2];
+        }
+        let (a, b) = if depth_inverted {
+            (-near / (far - near), near * far / (far - near))
+        } else {
+            (far / (far - near), -near * far / (far - near))
+        };
+        let tc = [[sx, 0.0, 0.0, 0.0], [0.0, sy, 0.0, 0.0], [0.0, 0.0, a, 1.0], [0.0, 0.0, b, 0.0]];
+        (fw, tc)
+    };
+    Some(ViewFrame {
+        world_to_view: single(&from_world),
+        view_to_clip: single(&to_clip),
+        cam_right: [view.to_world[0][0] as f32, view.to_world[0][1] as f32, view.to_world[0][2] as f32],
+        cam_up: [view.to_world[1][0] as f32, view.to_world[1][1] as f32, view.to_world[1][2] as f32],
+        cam_back: [view.to_world[2][0] as f32, view.to_world[2][1] as f32, view.to_world[2][2] as f32],
+        inv_sx: (1.0 / sx) as f32,
+        inv_sy: (1.0 / sy) as f32,
+        near: view.near,
+        far: view.far,
+        depth_inverted,
+        cam_pos: [view.to_world[3][0], view.to_world[3][1], view.to_world[3][2]],
+        from_world_f64: from_world,
+        to_clip_f64: to_clip,
+    })
+}
+
+const SLFG_CAMERA: usize = 0;
+const SLFG_DILATED: usize = 1;
+const SLFG_JITTERED: usize = 2;
+
+/// `LARP_SLFG_CAMERA`, `LARP_SLFG_DILATED`, `LARP_SLFG_JITTERED` (from GIMZZY's larp fork v3.0.0;
+/// dev, unset: as before): DLSS-G's "camera motion included", "motion vectors dilated" and
+/// "motion vectors jittered" set to 0 or 1 for both backends (NGX and Streamline), to try
+/// ghosting or smearing in generated frames without a rebuild. Each read once; `default`
+/// where unset or not a number.
+fn slfg_flag(which: usize, default: u8) -> u8 {
+    static READ: OnceLock<[Option<u8>; 3]> = OnceLock::new();
+    let read = READ.get_or_init(|| {
+        ["LARP_SLFG_CAMERA", "LARP_SLFG_DILATED", "LARP_SLFG_JITTERED"].map(|name| {
+            let v = std::env::var(name).ok().and_then(|v| v.trim().parse::<u8>().ok()).map(|v| v.min(1));
+            if let Some(v) = v {
+                tracing::info!("frame generation: {name}={v} (DLSS-G motion flag set by hand)");
+            }
+            v
+        })
+    });
+    read[which].unwrap_or(default)
+}
