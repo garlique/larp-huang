@@ -1009,19 +1009,33 @@ mod copy {
         }
     }
 
-    /// Each place's first copy attempt, and the first refusal: which panel was asked
-    /// for, and what the back buffer was when it was refused.
+    /// Each place's first copy, and a copy that stops after having worked: which
+    /// panel was asked for, and what the back buffer was.
+    ///
+    /// A present that copies nothing is normal, and the first thing I said about it
+    /// was wrong: `record_one` returns nothing whenever the panel's number has not
+    /// changed since the last draw, and for the performance panel whenever its paint
+    /// thread has not produced a picture yet (twice a second, against sixty presents).
+    /// So a refusal before anything ever copied is debug noise, and only a refusal
+    /// *after* this place has painted is worth a WARN: that is a panel that was on
+    /// screen and stopped being.
     fn painted(place: Place, ok: bool, format: i32, width: u32, height: u32) {
-        static SAID: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
-        let said = &SAID[place as usize];
-        let n = said.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if (ok && n == 0) || (!ok && n < 3) {
-            let what = ["the middle", "the corner", "the top"][place as usize];
-            if ok {
+        use std::sync::atomic::Ordering::Relaxed;
+        static COPIED: [std::sync::atomic::AtomicBool; 3] =
+            [const { std::sync::atomic::AtomicBool::new(false) }; 3];
+        static WARNED: [std::sync::atomic::AtomicBool; 3] =
+            [const { std::sync::atomic::AtomicBool::new(false) }; 3];
+        let what = ["the middle", "the corner", "the top"][place as usize];
+        if ok {
+            if !COPIED[place as usize].swap(true, Relaxed) {
                 tracing::info!(place = what, format, width, height, "overlay: the panel here was copied into the back buffer");
-            } else {
-                tracing::warn!(place = what, format, width, height, "overlay: the panel here shows and was not copied");
             }
+            return;
+        }
+        if COPIED[place as usize].load(Relaxed) && !WARNED[place as usize].swap(true, Relaxed) {
+            tracing::warn!(place = what, format, width, height, "overlay: the panel here painted and no longer copies");
+        } else {
+            tracing::debug!(place = what, "overlay: nothing new to copy for the panel here this present");
         }
     }
 
