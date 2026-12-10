@@ -53,6 +53,8 @@ mod shows;
 #[cfg(feature = "diagnostics")]
 pub mod tableslots;
 pub mod bvh;
+mod tonemap;
+mod hdrshot;
 pub mod dlss;
 mod dlssrr;
 pub mod dlssfg;

@@ -98,6 +98,8 @@ const STAGES: [(&str, &str); 4] = [("compute", "cs_6_6"), ("pixel", "ps_6_6"), (
 /// extension); `None` for any other name.
 fn profile(name: &str) -> Option<&'static str> {
     let (hash, stage) = name.split_once('.')?;
+    // `<hash>.<stage>.hdr`: the HDR tone mapping's replacement (`larp_gpu::tonemap`).
+    let stage = stage.strip_suffix(".hdr").unwrap_or(stage);
     if hash.len() != 16 || !hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
         return None;
     }

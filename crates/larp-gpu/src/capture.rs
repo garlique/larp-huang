@@ -311,6 +311,32 @@ fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: 
     }
 }
 
+/// A RGB8 buffer as a PNG file: the writer the captures and the tonemapped
+/// screenshots (`crate::hdrshot`) share. Extracted from what the captures
+/// used inline, so the two cannot drift into two PNG writers.
+pub(crate) fn write_png(path: &std::path::Path, w: u32, h: u32, rgb: Vec<u8>) {
+    let row = w as usize * 3;
+    let mut raw = Vec::with_capacity((row + 1) * h as usize);
+    for y in 0..h as usize {
+        raw.push(0);
+        raw.extend_from_slice(&rgb[y * row..(y + 1) * row]);
+    }
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut header = Vec::new();
+    header.extend(w.to_be_bytes());
+    header.extend(h.to_be_bytes());
+    header.extend([8, 2, 0, 0, 0]);
+    chunk(&mut png, b"IHDR", &header);
+    let mut compressed = vec![0u8; zlib_rs::compress_bound(raw.len())];
+    let (idat, _) = zlib_rs::compress_slice(&mut compressed, &raw, zlib_rs::DeflateConfig::new(6));
+    chunk(&mut png, b"IDAT", idat);
+    chunk(&mut png, b"IEND", &[]);
+    match std::fs::write(path, png) {
+        Ok(()) => tracing::info!(path = %path.display(), "screenshot: saved"),
+        Err(e) => tracing::warn!(error = %e, path = %path.display(), "screenshot: not saved"),
+    }
+}
+
 fn chunk(png: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     png.extend((data.len() as u32).to_be_bytes());
     let start = png.len();
