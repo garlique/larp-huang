@@ -2493,6 +2493,11 @@ mod state {
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
         let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
         super::count_draw();
+        // (The console takes one group count only, so a call that names another y or z
+        // stays on the inline path, where the warning below is said for it.)
+        if y * z == 1 && crate::list::defer(this, crate::list::thin::Call::DispatchMesh { x }) {
+            return;
+        }
         if y * z != 1 {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)"));
@@ -2511,6 +2516,11 @@ mod state {
     ) {
         let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
         super::count_draw();
+        // (An indirect one is dropped either way, and the warning says so: only a
+        // plain group count is worth writing down.)
+        if indirect == 0 && crate::list::defer(this, crate::list::thin::Call::DispatchMesh { x }) {
+            return;
+        }
         if indirect != 0 {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("mesh dispatches: an indirect one dropped (said once)"));
