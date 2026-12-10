@@ -247,6 +247,7 @@ impl List {
             crate::list::thin::Call::DepthBounds { min, max } => {
                 state.set_depth_bounds(list, min, max)
             }
+            crate::list::thin::Call::Topology { topology } => state.set_topology(list, topology),
             crate::list::thin::Call::VertexBuffers { start, count, ref views } => {
                 if views.is_empty() && count > 0 {
                     state.clear_vertex_buffers(start, count);
@@ -2265,6 +2266,9 @@ mod state {
     }
 
     pub(super) extern "system" fn topology(this: This, topology: u32) {
+        if crate::list::defer(this, crate::list::thin::Call::Topology { topology }) {
+            return;
+        }
         with_state(this, |list, s| s.set_topology(list, topology));
     }
     pub(super) extern "system" fn viewports(

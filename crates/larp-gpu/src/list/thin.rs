@@ -102,6 +102,8 @@ pub(crate) enum Call {
     StencilRef { reference: u32 },
     /// `RSSetDepthBounds`.
     DepthBounds { min: f32, max: f32 },
+    /// `IASetPrimitiveTopology`.
+    Topology { topology: u32 },
 }
 
 /// Whether list calls are written down at all.
@@ -427,6 +429,7 @@ mod tests {
             Call::BlendFactor { factor: None },
             Call::StencilRef { reference: 7 },
             Call::DepthBounds { min: 0.25, max: 1.0 },
+            Call::Topology { topology: 3 },
         ];
         for call in &calls {
             assert!(stream.record(call.clone()), "recorded");
