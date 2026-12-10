@@ -23,23 +23,49 @@ Only V-01 changed by decision rather than by evidence: we do not write the user'
 driver profile, because that needs administrator rights and outlives the program. That one
 stays a warning on the paper that ships.
 
-## Landed on this branch
+## Landed on this branch - the A/B sheet
 
-| Item | Commit | Switch to A/B |
-| --- | --- | --- |
-| **V-07** EcoQoS refused, process-wide and per compile thread | `818a36ca` | none — take it out by reverting; watch a warm-start compile after an Alt-Tab |
-| **V-02** the title's priority raises capped, its boost refusal refused | `05f117c4` | `LARP_TITLE_PRIORITY_MAX=off` (and `LARP_PRIORITY_BOOST=allow`) vs unset — judged by ear and by p99 |
-| **V-03** MXCSR FTZ+DAZ on every title thread | `67bad1de` | `LARP_DENORMALS=keep` vs unset — heard, not seen: listen late in a session |
-| **V-12** a voice stops re-walking its packet for every XMA frame | `c1045216` | none: the decode is asserted byte-identical, so there is nothing to turn off |
-| **V-23** the driver's own compile threads moved per phase | `b9b131e9` | `LARP_THROTTLE_NV_COMPILER=1` (their own measurement says off is safer — A/B decides) and `LARP_NV_COMPILER_PRIO` |
-| **V-11 (half)** display and system kept awake while the title runs | `6fbd60b8` | none — the claim is made where the player's window is made; the other half of `#96`/`#121` (exit when the window dies) is not in |
-| **V-17 turned into** the write-watch answer sized by the reported step | `8bde9a88` | none — same arithmetic either way, one retry if the report misleads; `C::Watches`/`C::WatchUs` show it |
-| **V-24** `[profile.harvest]`, `lto = "fat"`, `codegen-units = 1` | `8ed9c210` | build with `--profile harvest` and run that binary; `x86-64-v3` is deliberately not in it. Both built here: `release` 19,120,128 B in ~1 min, `harvest` 17,971,712 B (6 % smaller) in 6m10s |
-| **V-14 stage 1** value-only list calls written down, six workers translate them | `7c24f380` | `LARP_DEFER_LISTS=1` vs unset — read `preparing`, the 1 % low, and the `deferred list calls:` line |
-| **V-16 (first half)** the fed heap bridges small announcements at the measured width, and `LARP_HEAP_GAP` | `5fbe6e49` | `LARP_HEAP_GAP=512` (the old width) or `0` (no bridging) vs unset; `preparing`'s copy records are the number |
+`larp harvest` prints the same list from the binary, with what the current
+environment sets, so this table and the tool cannot disagree: `harvest::FEATURES` is
+the single list, and each gate reads its name from `harvest::DEFER_LISTS` and friends.
+`LARP_VODKA=1` is the default-on for all of them; a feature's own variable still wins.
 
-Both are `Cache: NONE`, `cargo test -p larp-hle -p larp-gpu` green (378 + 594), diagnostics
-build clean, **not yet run in game** — which is what the A/B against `main` is for.
+| Switch | Default | What it does | Commit |
+| --- | --- | --- | --- |
+| `LARP_VODKA` / `LARP_HARVEST` | off | the default for every row below | `b722627e` |
+| `LARP_DEFER_LISTS` (+ `LARP_DEFER_BACKLOG`, `LARP_THIN_THREADS`) | off | value-only list calls written down to a per-list stream, six of our threads translating them while the title records | `7c24f380`, `7102899f`, `2fa18be4` |
+| `LARP_COLD_SKIP` | on | a shadow refresh passes over a 2 MiB chunk nothing was written into | `081f8977` |
+| `LARP_DIRTY_4K` | on | a stale page the copy holds takes only the 4 KiB sub-pages the kernel named | `55963603` |
+| `LARP_CULL_FIRST` | on | the title's culling chain is never left unmade | `667b393b` |
+| `LARP_MIP_BIAS` (`auto`, `auto-soft`, a number) | off | samplers carry the render scale's mip bias | `d30802be` |
+| `LARP_THROTTLE_NV_COMPILER` (+ `LARP_NV_COMPILER_PRIO`) | off | the host's own compile threads moved per phase | `b9b131e9` |
+| `LARP_PIPELINE_THROTTLE` | on | compiles brake when Windows is short of commit headroom | `5a655bea` |
+| `LARP_LAZY_PIPELINES` | off | make only what a draw asks for, for a fast rebuild loop | `b4884e64` |
+| `LARP_WAIT_PIPELINES` | off | force the wait-for-everything path on any build | `b4884e64` |
+| `LARP_ARENA_KEEP` | 256 MiB | idle upload arenas stay committed between loads | `e4992071` |
+| `LARP_HEAP_GAP` | 2048 B | how far apart two fed-heap announcements may be and still merge | `5fbe6e49` |
+| - (no switch) | on | the write-watch answer sized by the kernel's reported step | `8bde9a88` |
+| - (no switch) | on | display and system kept awake for the run | `6fbd60b8` |
+| - (no switch) | on | MXCSR FTZ+DAZ on title threads (`LARP_DENORMALS=keep` to undo) | `67bad1de` |
+| - (no switch) | on | the title's priority raises capped, its boost refusal refused | `05f117c4` |
+| - (no switch) | on | EcoQoS refused, process and every compile thread | `818a36ca` |
+| - (no switch) | byte-identical | a voice stops re-walking its XMA packet per frame | `c1045216` |
+| `--profile harvest` | - | `lto = "fat"`, `codegen-units = 1` (17,971,712 B vs 19,120,128 B) | `8ed9c210` |
+
+Closed without a port, on evidence, with the site that proves it already ours: the
+explicit worker count (`LARP_PRELOAD_THREADS`), minimal-span root constants
+(`draw.rs:2324`), striped descriptor makes (`descriptor/host.rs` `made_locks`), the
+title's compute queues (`queues.rs`), the card-wait report (`copystat::card_waited`),
+stall stacks and the 20 s timing (`LARP_STALL_S`, `LARP_STACKS`), the 1455 pagefile
+case (`xmem.rs`), the dense journal walk V-17 assumed away, deferred COM release
+(`host::retire`, `RETIRED_RELEASE`, the reaper), `LARP_VIEW_STRIPES`, `LARP_NO_TEARING`.
+
+Still to take, each needing its own careful pass: the pointer-argument snapshots that
+let the rest of the list calls be deferred (`IASetVertexBuffers`, viewport arrays,
+barrier arrays, render-target handle lists), `descriptor::setnames`' ring of temporary
+view names, `cardmem::placeline`'s revisit of spilled read-only shadows, `host::sendprep`'s
+split submission, and the journal's own sharding.
+
 
 ## 0. Method, and what it says about their numbers
 
