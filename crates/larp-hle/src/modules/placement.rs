@@ -558,6 +558,157 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
 }
 
+/// The ceiling `LARP_TITLE_PRIORITY_MAX` leaves unset on a host of at most this
+/// many logical processors; a bigger host has the cores to spare and is left
+/// alone.
+const SMALL_HOST: usize = 12;
+
+/// The highest priority a title thread may raise itself to, `None` for no
+/// ceiling.
+///
+/// The console gives a title about 8 of its 12 processors, and every one of the
+/// title's own workers asks to be above normal there, where the competition is
+/// bounded by the machine it was balanced for. On a desktop CPU of six cores the
+/// same requests put the title's render, streaming and translate workers ahead
+/// of the thread that hands work to the card, and that thread then waits for a
+/// core while the card waits for it: the frame gets slower as more of the title's
+/// threads get "faster". So a raise above `ABOVE_NORMAL` is answered at
+/// `ABOVE_NORMAL` on a small host, and a lowering is passed through untouched -
+/// what the title wants to de-prioritise is the title's business.
+///
+/// `LARP_TITLE_PRIORITY_MAX=<-2..15>` names the ceiling, `off` or `none` removes
+/// it (for an A/B, or for a machine whose owner knows better than this rule).
+fn ceiling() -> Option<i32> {
+    static MAX: OnceLock<Option<i32>> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        let max = parse_ceiling(std::env::var_os("LARP_TITLE_PRIORITY_MAX").as_deref(), logical());
+        tracing::info!(
+            ceiling = max.map_or_else(|| "none".to_owned(), |c| c.to_string()),
+            logical = logical(),
+            "thread placement: the title's priority raises are capped here (LARP_TITLE_PRIORITY_MAX=off removes the cap)"
+        );
+        max
+    })
+}
+
+/// The host's logical processors, as the ceiling reads it.
+fn logical() -> usize {
+    std::thread::available_parallelism().map_or(SMALL_HOST, |n| n.get())
+}
+
+/// `LARP_TITLE_PRIORITY_MAX` as read from `value`, on a host of `logical`
+/// processors: `off`/`none` for no ceiling, a number for that one (clamped to
+/// what Windows takes), and unset for +1 on a host of [`SMALL_HOST`] or fewer
+/// and none above it. Read apart from the environment, so the default is a test
+/// and not a test that owns the process' environment.
+fn parse_ceiling(value: Option<&std::ffi::OsStr>, logical: usize) -> Option<i32> {
+    use windows_sys::Win32::System::Threading::{
+        THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_IDLE, THREAD_PRIORITY_TIME_CRITICAL,
+    };
+    let Some(raw) = value else {
+        return if logical <= SMALL_HOST { Some(THREAD_PRIORITY_ABOVE_NORMAL) } else { None };
+    };
+    let said = raw.to_string_lossy();
+    let said = said.trim();
+    if said.is_empty() || said.eq_ignore_ascii_case("off") || said.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    match said.parse::<i32>() {
+        // (Idle to time-critical: the whole range Windows takes. A ceiling at
+        // the bottom of it is not a raising of anything - `capped` only ever
+        // answers a raise, so a lower ceiling caps more of them.)
+        Ok(asked) => Some(asked.clamp(THREAD_PRIORITY_IDLE, THREAD_PRIORITY_TIME_CRITICAL)),
+        Err(_) => {
+            tracing::warn!("LARP_TITLE_PRIORITY_MAX: {said:?} is not a number, off or none; read as no ceiling");
+            None
+        }
+    }
+}
+
+/// What the title's own request becomes under [`ceiling`]: a raise is capped,
+/// a lowering and anything real-time are not.
+///
+/// The real-time exemption is the part that must not be guessed at. A title's
+/// audio mixer asks for `TIME_CRITICAL` because it has a deadline in
+/// milliseconds and no thread below it knows that; a ceiling that caught it
+/// turns a smooth mix into crackles that no log line names. So anything at or
+/// above `TIME_CRITICAL` is passed through whoever asked, and the ceiling only
+/// ever answers a raise of an ordinary worker.
+fn capped(asked: i32, ceiling: Option<i32>) -> i32 {
+    use windows_sys::Win32::System::Threading::THREAD_PRIORITY_TIME_CRITICAL;
+    if asked >= THREAD_PRIORITY_TIME_CRITICAL {
+        return asked;
+    }
+    match ceiling {
+        Some(max) if asked > max => max,
+        _ => asked,
+    }
+}
+
+/// The title setting a thread's priority: passed on, with a raise capped by
+/// [`ceiling`] (the module's text).
+pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
+    let set = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32);
+    let asked = capped(priority, ceiling());
+    if asked != priority && STATED_CAP.fetch_add(1, Relaxed) == 0 {
+        tracing::info!(
+            asked,
+            given = priority,
+            "thread placement: the title raised a thread past the ceiling; it got the ceiling (see LARP_TITLE_PRIORITY_MAX)"
+        );
+    }
+    set(thread, asked)
+}
+
+/// Whether the title may take the process's wake boosts away
+/// (`LARP_PRIORITY_BOOST=allow`, or `0`, to let it).
+fn keeps_boosts() -> bool {
+    static KEEP: OnceLock<bool> = OnceLock::new();
+    *KEEP.get_or_init(|| {
+        parse_boost(std::env::var_os("LARP_PRIORITY_BOOST").as_deref())
+    })
+}
+
+/// `LARP_PRIORITY_BOOST` as read from `value`: boosts kept unless the value
+/// asks for them to go.
+fn parse_boost(value: Option<&std::ffi::OsStr>) -> bool {
+    value
+        .map(|raw| {
+            let said = raw.to_string_lossy();
+            let said = said.trim();
+            !(said.eq_ignore_ascii_case("allow") || said.eq_ignore_ascii_case("drop") || said == "0")
+        })
+        .unwrap_or(true)
+}
+
+/// The title turning off the process's priority boosts: refused, by default.
+///
+/// A console title has no power management to speak of, so asking for boosts off
+/// costs it nothing there and is usually a leftover of a framework's own
+/// "I will pace myself" call. Here it is the difference between Windows waking
+/// the process on a timer and not: a layer that has just been told to run at a
+/// fixed frame rate, on a machine where the timer is what wakes it, sleeps past
+/// the frame instead. The refusal is one line and reversible by
+/// `LARP_PRIORITY_BOOST=allow`.
+pub extern "system" fn SetProcessPriorityBoost(process: *mut c_void, disable: i32) -> i32 {
+    let set =
+        host!("kernel32.dll", "SetProcessPriorityBoost": extern "system" fn(*mut c_void, i32) -> i32);
+    if disable != 0 && keeps_boosts() {
+        if STATED_BOOST.fetch_add(1, Relaxed) == 0 {
+            tracing::info!(
+                "thread placement: the title asked for the process's wake boosts off; they were kept (LARP_PRIORITY_BOOST=allow lets it have its way)"
+            );
+        }
+        return 1;
+    }
+    set(process, disable)
+}
+
+/// How much of each refusal above has been said at INFO: once each, because a
+/// title that sets priorities does it every few frames.
+static STATED_CAP: AtomicU64 = AtomicU64::new(0);
+static STATED_BOOST: AtomicU64 = AtomicU64::new(0);
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "placement",
@@ -567,18 +718,79 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-processtopology-*",
             "api-ms-win-core-processthreads-*",
         ],
-        exports: vec![hle_export!(SetThreadGroupAffinity), hle_export!(SetThreadAffinityMask), hle_export!(CreateThread)],
+        exports: vec![
+            hle_export!(SetThreadGroupAffinity),
+            hle_export!(SetThreadAffinityMask),
+            hle_export!(CreateThread),
+            hle_export!(SetThreadPriority),
+            hle_export!(SetProcessPriorityBoost),
+        ],
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        CONSOLE_PROCESSORS, CREATE_SUSPENDED, Mode, largest_cache_mask, parse_mode,
-        resume_created_thread,
+        CONSOLE_PROCESSORS, CREATE_SUSPENDED, Mode, capped, largest_cache_mask, parse_boost,
+        parse_ceiling, parse_mode, resume_created_thread,
     };
     use std::ffi::c_void;
     use std::ffi::OsStr;
+    use windows_sys::Win32::System::Threading::{
+        THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_IDLE,
+        THREAD_PRIORITY_NORMAL, THREAD_PRIORITY_TIME_CRITICAL,
+    };
+
+    /// A small host caps the title's raises at ABOVE_NORMAL; a big one has the
+    /// cores, and a named ceiling or `off` decides for itself.
+    #[test]
+    fn a_small_host_caps_the_titles_raises_and_a_big_one_does_not() {
+        let ceiling = |v: &str, logical| parse_ceiling(Some(OsStr::new(v)), logical);
+        assert_eq!(parse_ceiling(None, 12), Some(THREAD_PRIORITY_ABOVE_NORMAL), "unset, 12 or fewer");
+        assert_eq!(parse_ceiling(None, 6), Some(THREAD_PRIORITY_ABOVE_NORMAL));
+        assert_eq!(parse_ceiling(None, 24), None, "unset on a host with cores to spare");
+        assert_eq!(ceiling("off", 4), None);
+        assert_eq!(ceiling("NONE", 4), None);
+        assert_eq!(ceiling("", 4), None, "empty is off, as every switch reads it");
+        assert_eq!(ceiling("2", 4), Some(2), "a named ceiling");
+        assert_eq!(ceiling(" 3 ", 4), Some(3), "cmd keeps the space");
+        assert_eq!(ceiling("99", 4), Some(THREAD_PRIORITY_TIME_CRITICAL), "clamped to what Windows takes");
+        assert_eq!(ceiling("-99", 4), Some(THREAD_PRIORITY_IDLE), "and at the bottom too");
+        assert_eq!(ceiling("nonsense", 4), None, "a word that is not one reads as no ceiling");
+    }
+
+    /// The cap answers a raise, never a lowering, and never the real-time
+    /// threads: an audio mixer held below its request crackles, and nothing in
+    /// a log would say why. The ceiling is passed in, so this says the same
+    /// thing on a 6-core machine and a 24-core one.
+    #[test]
+    fn the_cap_answers_raises_only_and_never_a_realtime_thread() {
+        let ceiling = Some(THREAD_PRIORITY_ABOVE_NORMAL);
+        let cap = |asked| capped(asked, ceiling);
+        assert_eq!(cap(THREAD_PRIORITY_TIME_CRITICAL), THREAD_PRIORITY_TIME_CRITICAL);
+        assert_eq!(cap(THREAD_PRIORITY_TIME_CRITICAL + 1), THREAD_PRIORITY_TIME_CRITICAL + 1);
+        assert_eq!(cap(THREAD_PRIORITY_HIGHEST), THREAD_PRIORITY_ABOVE_NORMAL, "a raise stops at the ceiling");
+        assert_eq!(cap(THREAD_PRIORITY_NORMAL), THREAD_PRIORITY_NORMAL, "at and below the ceiling, as asked");
+        assert_eq!(cap(THREAD_PRIORITY_ABOVE_NORMAL), THREAD_PRIORITY_ABOVE_NORMAL, "the ceiling itself");
+        assert_eq!(cap(-1), -1, "a lowering is the title's business");
+        assert_eq!(cap(THREAD_PRIORITY_IDLE), THREAD_PRIORITY_IDLE, "even the lowest one");
+        assert_eq!(
+            capped(THREAD_PRIORITY_IDLE, Some(THREAD_PRIORITY_ABOVE_NORMAL)),
+            THREAD_PRIORITY_IDLE,
+            "a ceiling never raises a thread, whatever its value"
+        );
+        assert_eq!(capped(THREAD_PRIORITY_HIGHEST, None), THREAD_PRIORITY_HIGHEST, "no ceiling: as asked");
+    }
+
+    #[test]
+    fn wake_boosts_are_kept_unless_the_title_asks_twice_for_them_off() {
+        let boost = |v: &str| parse_boost(Some(OsStr::new(v)));
+        assert!(parse_boost(None), "unset keeps them");
+        assert!(boost("1"), "a value that does not ask for them off keeps them");
+        assert!(!boost("allow"));
+        assert!(!boost("0"));
+        assert!(!boost(" DROP "));
+    }
 
     #[test]
     fn cores_mode_reads_each_word_whatever_its_case() {
