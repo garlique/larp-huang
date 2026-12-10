@@ -248,6 +248,9 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     follow: Follow::new(),
 });
 
+/// Report windows counted, for the info summary in [`line`]: a plain build cannot
+/// log the debug line every window.
+static WINDOW: AtomicU64 = AtomicU64::new(0);
 /// The transient pool's title range `[from, to)` ([`transient_pool`]).
 static TRANSIENT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
@@ -1660,6 +1663,23 @@ pub(crate) fn line(frames: f64) {
     .map(e);
     // Of `c`, not of the counters: `line` has already taken them.
     let all: u64 = c[..2 * EVENTS].iter().sum();
+    // A plain build cannot show the line below: the cap in `larp_core::logging` is
+    // INFO unless the build has the diagnostics feature, and that cap sits in front
+    // of the filter, so `LARP_LOG` cannot lift it. What an in-place feed of the heap
+    // would take away is therefore said at info too, every sixth report: the copies
+    // queued and their megabytes, the ranges refused in the card's own memory, and
+    // how long announcements held the feed's lock. The same build's LARP_CARD_TIMES
+    // lines already do this for the card's time.
+    if all != 0 && WINDOW.fetch_add(1, Ordering::Relaxed).is_multiple_of(6) {
+        tracing::info!(
+            copies = n(all),
+            mib = mb(all) * 1e6 / 1048576.0,
+            refused = n(c[REFUSED]),
+            held_us = c[HELD_US] as f64 / frames,
+            "fed graphics heap per frame: {:.1} copies queued; an in-place feed would queue none",
+            n(all)
+        );
+    }
     tracing::debug!(
         "the fed graphics heap per frame: {:.1} copies queued in all ({:.2} MB); by cause, cache write-backs {:.1} ({:.2}), the frame heaps' flip \
          {:.1} ({:.2}), transient releases {:.1} ({:.2}), transient kicks {:.1} ({:.2}), retired transient pages still held at an \
