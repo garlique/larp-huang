@@ -66,6 +66,19 @@ undocumented_unsafe_blocks = "allow"
 # gigabytes of game data; keep them fast even in debug builds.
 opt-level = 2
 
+# Debug and test builds carry line tables, not full type and variable info:
+# the same thing `[profile.release]` writes. Full CodeView for every one of
+# these crates, plus the same again for the ~200 dependencies built at
+# opt-level 2, plus a test harness per crate, is what took `target/debug` to
+# 97 GB - the information is not worth that. A panicking test still names the
+# file, line and assertion, and a stack from a test build still resolves to
+# lines, which is what the debug info was being used for.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.test]
+debug = "line-tables-only"
+
 [profile.release]
 debug = "line-tables-only"
 # Across crates: every title call enters `larp-hle` and crosses into

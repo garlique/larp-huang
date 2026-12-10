@@ -28,9 +28,29 @@ impl Scratch {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target")
-            .join(format!("larp-pso-test-{}-{nonce}-{seq}", std::process::id()));
+        // Sweep what an earlier run left before adding to it: a folder named
+        // with another process cannot belong to anything still running, and the
+        // ones this run makes are removed by their own guards. Disk used by
+        // these tests is therefore bounded by the tests that are running, not
+        // by how many times they have been run - which is what let eleven runs
+        // leave litter behind before.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        if let Ok(entries) = fs::read_dir(&root) {
+            for entry in entries.flatten() {
+                let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                let Some(pid) = name.strip_prefix("larp-pso-test-") else {
+                    continue;
+                };
+                let Some(pid) = pid.split('-').next() else { continue };
+                if pid == std::process::id().to_string() || pid.parse::<u32>().is_err() {
+                    continue;
+                }
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+        let path = root.join(format!("larp-pso-test-{}-{nonce}-{seq}", std::process::id()));
         fs::create_dir_all(&path).unwrap();
         Self(path)
     }
@@ -518,4 +538,19 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
     driver.request(&store, BLOB_A, false);
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     assert_eq!(in_play_counts(), (from_blob, compiled));
+}
+/// What an earlier run left behind is taken the first time a folder is made;
+/// this run's own folders are not.
+#[test]
+fn stale_scratch_folders_from_earlier_runs_are_swept() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+    let stale = root.join("larp-pso-test-999997-1-0");
+    let own = format!("larp-pso-test-{}-2-0", std::process::id());
+    fs::create_dir_all(&stale).unwrap();
+    fs::create_dir_all(root.join(&own)).unwrap();
+    let scratch = Scratch::new();
+    assert!(!stale.exists(), "a folder from an earlier run survived the sweep");
+    assert!(root.join(&own).exists(), "this run's own folder must survive");
+    drop(scratch);
+    let _ = fs::remove_dir_all(root.join(&own));
 }
