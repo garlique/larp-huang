@@ -1526,7 +1526,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         // camera are ready, else DLSS Super Resolution.
         let want_rr_now = ngx.rr && (ctx.rr || crate::dlssrr::wanted()) && !RR_BROKEN.load(Relaxed);
         let rr_inputs = if want_rr_now {
-            let got = crate::dlssfg::current_view_frame(planes, fov, depth_inverted, render).and_then(|mut vf| {
+            let view = crate::dlssfg::current_view_frame(planes, fov, depth_inverted, render);
+            // Which of the two the fallback was waiting on, since they fail for
+            // different reasons and the answer says where to look next.
+            let camera_ok = view.is_some();
+            let got = view.and_then(|mut vf| {
                 crate::dlssrr::unpack(
                     list,
                     state,
@@ -1540,7 +1544,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 )
                 .map(|unpacked| (unpacked, vf.world_to_view, vf.view_to_clip))
             });
-            rr_fell_back(if got.is_some() { None } else { Some("G-buffer guides or camera not ready") });
+            rr_fell_back(match (&got, camera_ok) {
+                (Some(_), _) => None,
+                (None, false) => Some("no camera view frame for the dispatch"),
+                (None, true) => Some("the title's G-buffer passes were not noted (no MRT six-target pass seen)"),
+            });
             got
         } else {
             None

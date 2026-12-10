@@ -3006,6 +3006,19 @@ impl State {
             Some(host.dsv(texture, record.depth_desc().as_ref()))
         });
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
+        // Ray Reconstruction reads the title's G-buffer: the six MRT targets and
+        // depth are the opaque pass whose albedo, smoothness and normals it wants,
+        // and the single-target pass before transparency is where the specular-hit
+        // distance is still readable. Noted from rickestrickster's fork; without
+        // this the capture has nothing to hand the guide inputs to, and
+        // `dlssrr::unpack` falls back to Super Resolution every frame.
+        if crate::dlssrr::wanted() {
+            if self.targets.len() == 6 && self.depth != 0 {
+                crate::dlssrr::note_mrt(&self.targets, self.depth);
+            } else if self.targets.len() == 1 && self.depth != 0 {
+                crate::dlssrr::snapshot_before_transparency(list, self.targets[0], self.depth);
+            }
+        }
         // SAFETY: an open list; the views were just made.
         unsafe {
             list.list.OMSetRenderTargets(
