@@ -373,6 +373,12 @@ pub(crate) fn with_recording<R>(
     if table != LIST_FUNCTIONS.0.as_ptr().cast() && table != NEWER_LIST_FUNCTIONS.0.as_ptr().cast() {
         return None;
     }
+    // (Layer work recorded into the middle of a title list goes after everything
+    // the title wrote down before it, exactly as a hooked call of the title's own
+    // does: `crate::list::thin`.)
+    if !REPLAYING.with(|r| r.get()) {
+        settle(this);
+    }
     // SAFETY: one of our lists, by its table.
     let list = unsafe { &*this.cast::<List>() };
     let host = list.host.as_ref()?;
@@ -2992,6 +2998,9 @@ fn apply_pix_marker_if(this: This, marker: crate::pix::DecodedMarker, forward: b
     if !forward || this.is_null() {
         return;
     }
+    // (A marker names the work around it, so it goes after the calls written down
+    // before it - otherwise a deferred draw lands inside the wrong event.)
+    settle(this);
     // SAFETY: `this` is non-null and points to one of our live `List`s.
     let list = unsafe { &*this.cast::<List>() };
     let Some(host) = list.host.as_ref() else {
