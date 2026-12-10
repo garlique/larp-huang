@@ -1695,6 +1695,9 @@ fn progress() {
     const SHOWN_FROM: u64 = 10;
     /// How often the hold is said in the log, whatever the overlay does with it.
     const HOLD_LINE_EVERY: Duration = Duration::from_secs(30);
+    /// How often the whole state of the batch is said, hold or no hold: which lane
+    /// the pipelines are sitting in is the question when no panel asks to show.
+    const HOLD_STATE_EVERY: Duration = Duration::from_secs(5);
     let spawned = std::thread::Builder::new().name("larp-pipelines-progress".into()).spawn(|| {
         // What was finished when the batch began, and since when the queue is empty.
         let mut batch_from = FINISHED.load(Ordering::Relaxed);
@@ -1710,6 +1713,7 @@ fn progress() {
         // that finishes in a quarter of a minute into one that runs for ten.
         let began = Instant::now();
         let mut last_hold_line = Instant::now();
+        let mut last_state_line = Instant::now();
         loop {
             std::thread::sleep(Duration::from_millis(250));
             // The host's own compile threads, put where this phase of the run
@@ -1742,6 +1746,23 @@ fn progress() {
             let loaded = super::blobs::LOADED.load(Ordering::Relaxed).saturating_sub(batch_loaded_from);
             let loading_cache = loaded > 0 && loaded >= compiled;
             let hold = HOLD.load(Ordering::Relaxed);
+            if last_state_line.elapsed() >= HOLD_STATE_EVERY && (hold || waiting != 0 || made != 0) {
+                last_state_line = Instant::now();
+                let [compute, queued, requested] = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).depth();
+                tracing::info!(
+                    hold,
+                    waiting,
+                    made,
+                    of,
+                    compute_queued = compute,
+                    queued,
+                    requested,
+                    loaded,
+                    compiled,
+                    s = began.elapsed().as_secs(),
+                    "pipelines: where the batch stands"
+                );
+            }
             if hold && last_hold_line.elapsed() >= HOLD_LINE_EVERY {
                 last_hold_line = Instant::now();
                 tracing::info!(
@@ -1951,6 +1972,19 @@ struct Queue {
 }
 
 impl Queue {
+    /// What is in the queue itself, by lane: the state line the hold prints
+    /// ([`progress`]) needs this beside [`WAITING`], because a batch that is queued
+    /// and never starts - which is the failure where the title stands at its menu
+    /// with no panel and nothing to read - shows as deep lanes and an empty
+    /// [`WAITING`], and nothing else about the run says so.
+    fn depth(&self) -> [u64; 3] {
+        [
+            self.compute_queued.len() as u64,
+            self.queued.len() as u64,
+            self.requested.len() as u64,
+        ]
+    }
+
     const fn new() -> Self {
         Self {
             compute_queued: VecDeque::new(),
