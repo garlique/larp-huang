@@ -233,6 +233,14 @@ impl List {
             }
             crate::list::thin::Call::Dispatch { x, y, z, threads } => state.dispatch(list, x, y, z, threads),
             crate::list::thin::Call::DispatchMesh { x } => state.dispatch_mesh(list, x),
+            crate::list::thin::Call::IndexBuffer { view } => state.set_index_buffer(view.as_ref()),
+            crate::list::thin::Call::VertexBuffers { start, count, ref views } => {
+                if views.is_empty() && count > 0 {
+                    state.clear_vertex_buffers(start, count);
+                } else {
+                    state.set_vertex_buffers(start, views);
+                }
+            }
         }
     }
 }
@@ -2389,7 +2397,15 @@ mod state {
     }
     pub(super) extern "system" fn index_buffer(this: This, view: *const IndexView) {
         let _zone = larp_tracy::zone_fine!("list: index buffer");
-        // SAFETY: the title passes a view or null.
+        // SAFETY: the title passes a view or null; the copy is taken now, at the
+        // title's moment, which is what lets the call be run later.
+        let asked = crate::list::defer(
+            this,
+            crate::list::thin::Call::IndexBuffer { view: unsafe { view.as_ref() }.copied() },
+        );
+        if asked {
+            return;
+        }
         with_state(this, |_, s| s.set_index_buffer(unsafe { view.as_ref() }));
     }
     pub(super) extern "system" fn vertex_buffers(
@@ -2399,6 +2415,19 @@ mod state {
         views: *const VertexView,
     ) {
         let _zone = larp_tracy::zone_fine!("list: vertex buffers");
+        // (The views copied out of the title's array now: `IASetVertexBuffers`
+        // takes a pointer the title owns, and it is free to reuse that storage by
+        // the time our thread gets here.)
+        if crate::list::defer(
+            this,
+            crate::list::thin::Call::VertexBuffers {
+                start,
+                count,
+                views: items(views, count).to_vec().into_boxed_slice(),
+            },
+        ) {
+            return;
+        }
         with_state(this, |_, s| {
             if views.is_null() {
                 s.clear_vertex_buffers(start, count);

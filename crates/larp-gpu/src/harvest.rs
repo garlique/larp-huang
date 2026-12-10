@@ -49,7 +49,7 @@ pub(crate) const FEATURES: &[Feature] = &[
     Feature {
         name: DEFER_LISTS,
         default: "off",
-        what: "value-only list calls (draws, dispatches) are written down for six workers of ours to translate",
+        what: "list calls (draws, dispatches, and the vertex/index buffer binds, whose arguments are copied at the call) are written down for six workers of ours to translate",
     },
     Feature {
         name: LAZY_PIPELINES,

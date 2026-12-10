@@ -45,8 +45,15 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{AcqRel, Acquire, Relaxed, Release}};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
-/// A call whose arguments are values, waiting to be run.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// A call waiting to be run: its arguments are values, or copies of what the
+/// title's pointers held at the moment it made the call.
+///
+/// A call that takes a pointer may only be written down when everything behind
+/// that pointer is copied here, at the title's own moment: the title owns that
+/// memory and may rewrite or free it before our thread gets to the call. The two
+/// vertex-and-index calls are exactly that case, and they are the two after the
+/// draws by number of calls in a frame, so they come first.
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Call {
     Draw {
         vertices: u32,
@@ -69,6 +76,18 @@ pub(crate) enum Call {
     },
     DispatchMesh {
         x: u32,
+    },
+    /// `IASetIndexBuffer`: the view, or `None` for the null one the title
+    /// passes to unbind.
+    IndexBuffer {
+        view: Option<crate::draw::IndexView>,
+    },
+    /// `IASetVertexBuffers`: the slot to start at, and a copy of each view the
+    /// title named. Empty means the null array, which clears the slots.
+    VertexBuffers {
+        start: u32,
+        count: u32,
+        views: Box<[crate::draw::VertexView]>,
     },
 }
 
@@ -356,18 +375,33 @@ mod tests {
             Call::DrawIndexed { indices: 6, instances: 2, first: 12, base: -3, first_instance: 1 },
             Call::Dispatch { x: 8, y: 1, z: 1, threads: true },
             Call::DispatchMesh { x: 64 },
+            // (The copied ones: what the title's pointers held at this moment, not
+            // what they hold when the call runs.)
+            Call::IndexBuffer { view: Some(crate::draw::IndexView::at(0x1234, 6, 1)) },
+            Call::IndexBuffer { view: None },
+            Call::VertexBuffers {
+                start: 1,
+                count: 2,
+                views: vec![
+                    crate::draw::VertexView::at(0x2000, 4, 12),
+                    crate::draw::VertexView::at(0x3000, 8, 20),
+                ]
+                .into_boxed_slice(),
+            },
+            // (The null array: no views, but the slots it names are cleared.)
+            Call::VertexBuffers { start: 0, count: 3, views: Box::new([]), },
         ];
-        for call in calls {
-            assert!(stream.record(call), "recorded");
+        for call in &calls {
+            assert!(stream.record(call.clone()), "recorded");
         }
-        assert_eq!(stream.recorded.load(Relaxed), 4);
-        assert_eq!(stream.pending(), 4, "nothing run yet");
+        assert_eq!(stream.recorded.load(Relaxed), calls.len() as u64);
+        assert_eq!(stream.pending(), calls.len() as u64, "nothing run yet");
 
         let chunk = stream.claim().expect("a worker can take the front");
         let mut seen = Vec::new();
-        chunk.run_with(|call| seen.push(*call));
+        chunk.run_with(|call| seen.push(call.clone()));
         assert_eq!(seen, calls.to_vec(), "in the title's order, unchanged");
-        assert_eq!(stream.done.load(Relaxed), 4, "and counted as run");
+        assert_eq!(stream.done.load(Relaxed), calls.len() as u64, "and counted as run");
         assert!(stream.is_settled(), "the stream is empty");
     }
 

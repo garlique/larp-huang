@@ -40,19 +40,36 @@ enum Root {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct VertexView {
     address: u64,
     size: u32,
     stride: u32,
 }
 
+impl VertexView {
+    /// A view of `size` bytes of stride `stride` at `address`, for a test that
+    /// needs to hold one without reading anyone's memory.
+    #[cfg(test)]
+    pub(crate) const fn at(address: u64, size: u32, stride: u32) -> VertexView {
+        VertexView { address, size, stride }
+    }
+}
+
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct IndexView {
     address: u64,
     size: u32,
     format: u32,
+}
+
+impl IndexView {
+    /// A view of `size` bytes in `format` at `address`, for tests.
+    #[cfg(test)]
+    pub(crate) const fn at(address: u64, size: u32, format: u32) -> IndexView {
+        IndexView { address, size, format }
+    }
 }
 
 /// What a depth view does with its texture ([`depth_state`]): writes it
