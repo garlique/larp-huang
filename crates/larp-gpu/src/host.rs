@@ -15447,6 +15447,9 @@ impl Meter {
         crate::overlay::perf::second(busy, copy_mb);
         crate::hostmem::second();
         crate::heapfeed::line(frames);
+        // The fed heap written in place says what it took off the copy queue, at
+        // info and only while that path is the one in use (`IN_PLACE_ON`).
+        crate::heapfeed::in_place_line(frames);
         copy_line(frames);
         presents_ahead_line();
         crate::shadow::back_line(frames);
@@ -18545,6 +18548,35 @@ impl Host {
         self.card_mapped_buffer_as(pool, size, false)
     }
 
+    /// Whether the runtime advertises card-memory heaps the CPU writes as
+    /// `D3D12_HEAP_TYPE_GPU_UPLOAD` (`OPTIONS16::GPUUploadHeapSupported`): what the
+    /// heap holding the fed graphics heap has to be for the feed to write it in
+    /// place instead of copying into it. Asked once, and cached.
+    ///
+    /// NVAPI's CPU-visible VRAM is not counted here. The feed checks the heap's own
+    /// type with `GetHeapProperties` before it maps, and `uav_buffer_in_heap` falls
+    /// back to a heap of the card's own when it is given none of this type, so a
+    /// wrong answer costs a fallback and a line, not the picture.
+    /// `Host::card_mapped_buffer_as` below asks the same question for its own
+    /// choice; the two become one decision when the in-place feed is no longer a
+    /// switch under test.
+    pub(crate) fn gpu_upload_heaps(&self) -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+            // SAFETY: a plain query into a struct of its size.
+            let asked = unsafe {
+                self.device.CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS16,
+                    (&raw mut options).cast(),
+                    size_of_val(&options) as u32,
+                )
+            };
+            let yes = asked.is_ok() && options.GPUUploadHeapSupported.as_bool();
+            tracing::info!(gpu_upload_heaps = yes, "card memory the CPU writes in place");
+            yes
+        })
+    }
     /// [`Host::card_mapped_buffer`], with `uav` one shaders may also write
     /// (unordered access). Uses `D3D12_HEAP_TYPE_GPU_UPLOAD` when advertised,
     /// or opt-in NVAPI CPU-visible VRAM (`nvapi_cvv = on` / `LARP_CVV=1`) on
@@ -18797,25 +18829,51 @@ impl Host {
     /// with the heap: the buffer's bytes are the heap's, so a further buffer
     /// placed in the heap shows the same bytes from another first byte
     /// ([`Host::uav_buffer_from`]), also one from below the buffer's.
-    /// Zeroed, as a committed buffer is: the heap is new and made zeroed.
+    /// The heap is new and made zeroed, but nothing should read that as a promise
+    /// about its contents: the Debug Layer says placed buffers' initial state is
+    /// ignored (`CreatePlacedResource: Ignoring InitialState ... effectively created
+    /// in COMMON`), and the only caller of this feeds its whole range up before
+    /// anything reads it (`crate::heapfeed::fill`), which is the real guarantee.
     /// The heap is counted in `pool` (`crate::hostmem`).
+    /// The heap is the card's own memory, or - where `upload` - of the type the CPU
+    /// writes too (`GPU_UPLOAD`), which is what lets a feed of the buffer skip the
+    /// copy queue. A driver that gives no heap of that type, or none with these
+    /// flags, is not an error: the card's own heap is made instead and said.
     #[track_caller]
-    pub(crate) fn uav_buffer_in_heap(&self, pool: Pool, size: u64, lead: u64) -> Option<(ID3D12Resource, ID3D12Heap)> {
+    pub(crate) fn uav_buffer_in_heap(
+        &self,
+        pool: Pool,
+        size: u64,
+        lead: u64,
+        upload: bool,
+    ) -> Option<(ID3D12Resource, ID3D12Heap)> {
         crate::made::at("card buffer", size);
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
-        let desc = D3D12_HEAP_DESC {
+        let desc = |kind| D3D12_HEAP_DESC {
             SizeInBytes: lead.saturating_add(size).max(1),
-            Properties: D3D12_HEAP_PROPERTIES {
-                Type: D3D12_HEAP_TYPE_DEFAULT,
-                ..Default::default()
-            },
+            Properties: D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() },
             Alignment: 0,
             Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
         };
         let mut heap: Option<ID3D12Heap> = None;
-        // SAFETY: plain creation.
-        let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
+        // SAFETY: plain creation, of either heap type.
+        let (made, kind) = if upload {
+            let asked = unsafe { self.device.CreateHeap(&desc(D3D12_HEAP_TYPE_GPU_UPLOAD), &mut heap) };
+            match asked.ok().and(heap.take()) {
+                Some(h) => {
+                    heap = Some(h);
+                    (Ok(()), "GPU_UPLOAD")
+                }
+                None => {
+                    tracing::info!(size, "host buffers: no GPU_UPLOAD heap; the heap is the card's own");
+                    let again = unsafe { self.device.CreateHeap(&desc(D3D12_HEAP_TYPE_DEFAULT), &mut heap) };
+                    (again, "DEFAULT")
+                }
+            }
+        } else {
+            (unsafe { self.device.CreateHeap(&desc(D3D12_HEAP_TYPE_DEFAULT), &mut heap) }, "DEFAULT")
+        };
         let heap = match made.ok().and(heap) {
             Some(heap) => heap,
             None => {
@@ -18827,6 +18885,7 @@ impl Host {
         crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
         let buffer = self.uav_buffer_from(&heap, lead, size)?;
         note_buffer("unordered access, over a heap of its own", &buffer, size);
+        tracing::debug!(kind, size, "host buffers: the unordered-access heap made");
         Some((buffer, heap))
     }
 
