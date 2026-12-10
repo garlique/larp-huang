@@ -1,5 +1,6 @@
 /target
 **/*.rs.bk
-# Byte-compiled Python from the tools/ scripts (measure, release).
+
+# Python bytecode from the tools/ scripts (measure, release) and their test suites.
 __pycache__/
 *.pyc
