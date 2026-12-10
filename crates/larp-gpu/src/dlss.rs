@@ -1719,6 +1719,15 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 static RR_FELL_BACK: Mutex<Option<&'static str>> = Mutex::new(None);
 /// A ray reconstruction call failed: Super Resolution for the rest of the run.
 static RR_BROKEN: AtomicBool = AtomicBool::new(false);
+/// Whether Ray Reconstruction is actively denoising frames right now, and has
+/// not been given up on after a failure - `crate::dlssrr`'s own answer, which it
+/// sets when an evaluate runs as RR and clears when the feature falls back.
+/// `crate::rtultra` asks this before it leaves the title's ray-tracing denoiser
+/// globals alone: with the title's denoiser still driving the picture, the Ultra
+/// tier's tuning is what the player sees, not a guide's result.
+pub fn rr_active() -> bool {
+    crate::dlssrr::is_active() && !RR_BROKEN.load(Relaxed)
+}
 /// Since the last report: evaluations by ray reconstruction.
 static RECONSTRUCTED: AtomicU64 = AtomicU64::new(0);
 

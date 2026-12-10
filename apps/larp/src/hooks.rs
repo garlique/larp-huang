@@ -3144,3 +3144,27 @@ mod tests {
         }
     }
 }
+
+/// RT Ultra (`larp_hle::rtultra`, after sov87's larp-rt-ultra): on the build whose
+/// table this is, the ray-tracing table's NaN guard and the preset's live values,
+/// held once a frame by the settings manager's condition or, where that is not
+/// hooked, a thread every 250 ms. Call before the title runs, after `settings`.
+pub fn rt_ultra(blake3_hex: &str, base: usize) {
+    if larp_game::hooks::hooks(blake3_hex).and_then(|h| h.lod_scale.as_ref()).is_none() {
+        tracing::warn!("RT Ultra: not this build (its places are the retail build's)");
+        return;
+    }
+    larp_hle::rtultra::install(base);
+    if larp_hle::settings::live() {
+        return;
+    }
+    let started = std::thread::Builder::new()
+        .name("larp-rt-ultra".to_owned())
+        .spawn(|| loop {
+            larp_hle::rtultra::frame();
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        });
+    if let Err(error) = started {
+        tracing::warn!("RT Ultra: its thread did not start: {error}");
+    }
+}
