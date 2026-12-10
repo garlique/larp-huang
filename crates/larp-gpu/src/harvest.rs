@@ -18,6 +18,7 @@ use std::sync::OnceLock;
 
 /// The harvested switches, each named once so a gate and the listing cannot drift
 /// apart on a spelling.
+pub(crate) const THIN_THREADS: &str = "LARP_THIN_THREADS";
 pub(crate) const DEFER_LISTS: &str = "LARP_DEFER_LISTS";
 pub(crate) const DEFER_BACKLOG: &str = "LARP_DEFER_BACKLOG";
 pub(crate) const COLD_SKIP: &str = "LARP_COLD_SKIP";
@@ -47,6 +48,11 @@ pub(crate) const FEATURES: &[Feature] = &[
         name: DEFER_LISTS,
         default: "off",
         what: "value-only list calls (draws, dispatches) are written down for six workers of ours to translate",
+    },
+    Feature {
+        name: THIN_THREADS,
+        default: "6 threads",
+        what: "how many of ours translate the written-down list calls",
     },
     Feature {
         name: DEFER_BACKLOG,

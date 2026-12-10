@@ -23,10 +23,24 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use super::List;
 use super::thin::{Call, Stream};
 
-/// Threads of ours that translate list calls. Six, the number of recording threads
-/// the title itself runs, so a run where the title has six workers busy never has
-/// fewer threads making progress than it had before.
-const WORKERS: usize = 6;
+/// How many threads of ours translate list calls (`LARP_THIN_THREADS`, 6 by
+/// default): the number of recording threads the title itself runs, so a run never
+/// has fewer threads making progress than it had before. Fewer is a legitimate A/B
+/// answer - if the streams are not the bottleneck, four workers cost less than six -
+/// and more is there for a machine with cores the title is not using.
+fn workers() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var(crate::harvest::THIN_THREADS)
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|n| (1..=32).contains(n))
+            .unwrap_or(DEFAULT_WORKERS)
+    })
+}
+
+/// The title's own count of recording threads in the runs this was measured on.
+const DEFAULT_WORKERS: usize = 6;
 
 struct Token {
     /// The title's list object, for the run: it holds the host list and the state.
@@ -82,7 +96,7 @@ fn start_once() {
     if RUNNING.swap(true, Relaxed) {
         return;
     }
-    for i in 0..WORKERS {
+    for i in 0..workers() {
         let built = std::thread::Builder::new()
             .name(format!("larp-thin-{i}"))
             .spawn(worker);
