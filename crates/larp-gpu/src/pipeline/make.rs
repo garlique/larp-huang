@@ -2140,6 +2140,7 @@ fn workers() -> bool {
             }
             let spawned = builder.spawn(move || {
                     register_worker(i);
+                    keep_unthrottled();
                     // Its lock and mark ([`PRIORITY_LOCKS`], [`BOOSTED`]); a
                     // worker past them has its own, which no waiter raises by.
                     let spare = (Mutex::new(()), AtomicU8::new(BOOST_NONE));
@@ -2263,6 +2264,52 @@ static PRIORITY_LOCKS: [Mutex<()>; BOOSTABLE] = [const { Mutex::new(()) }; BOOST
 /// Worker `i`'s id in [`Pending::maker`]: its index plus one.
 fn worker_id(i: usize) -> u32 {
     u32::try_from(i + 1).unwrap_or(u32::MAX)
+}
+
+/// Keeps this compile worker out of Windows' background-CPU lane.
+///
+/// A thread that is not the foreground window's is a candidate for EcoQoS: the
+/// scheduler moves it to the slow end of the machine, and a pool of workers that
+/// all compile pipelines at once is exactly the shape Windows reads as
+/// background work. The process-wide claim
+/// (`larp-hle::runtime::use_console_timers`) is not enough on its own, because
+/// Windows keeps a per-thread claim too, and a thread that inherits the state
+/// while the window is hidden keeps it after the window returns - which is the
+/// Alt-Tab-in-the-middle-of-a-warm-start report, with the compile of a few
+/// thousand pipelines taking minutes instead of seconds.
+///
+/// Claims the throttle for this thread and refuses it; the priority of the same
+/// thread is [`set_own_thread_priority`], which is a different dial (whose lane,
+/// not whether it is slowed at all) and is why both are set here.
+fn keep_unthrottled() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadInformation, THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE,
+        ThreadPowerThrottling,
+    };
+    let keep = THREAD_POWER_THROTTLING_STATE {
+        Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: 0,
+    };
+    // SAFETY: a plain per-thread setting on this thread's own pseudo handle;
+    // `keep` outlives the call.
+    let kept = unsafe {
+        SetThreadInformation(
+            GetCurrentThread(),
+            ThreadPowerThrottling,
+            (&raw const keep).cast(),
+            size_of_val(&keep) as u32,
+        )
+    };
+    if kept == 0 {
+        // A host that will not take the claim still runs the worker; the frame
+        // is only slower, and once, on this line rather than every compile.
+        tracing::debug!(
+            error = %std::io::Error::last_os_error(),
+            "pipelines: the host refused to unthrottle a compile thread; it may run in the background lane"
+        );
+    }
 }
 
 /// Sets the calling worker's own priority: normal, or below normal.

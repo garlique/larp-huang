@@ -191,22 +191,36 @@ pub fn title() -> Title {
         .unwrap_or_default()
 }
 
-/// Gives the process the console's millisecond timers. Titles pace
-/// themselves with short waits (the title's audio mixer sleeps
+/// Gives the process the console's millisecond timers, and keeps Windows from
+/// putting the whole process in the slow lane.
+///
+/// Titles pace themselves with short waits (the title's audio mixer sleeps
 /// about 4 ms per 5.3 ms block) and cannot tune the timer on the console;
 /// a desktop process waits in 15.6 ms ticks unless it asks for finer ones,
 /// and Windows 11 drops that request while the window is hidden unless the
-/// process opts out. Process-wide, for the whole run.
+/// process opts out.
+///
+/// The second opt-out is the one that costs frames rather than sleeps: a
+/// window that is not in the foreground is a process with no user watching it,
+/// so Windows 11's EcoQoS moves an unpinned process to the slow end of the
+/// machine's own scheduling (its threads run last, and on the idle cores).
+/// Alt-Tabbing to another window in the middle of a run therefore throttles
+/// the layer while it is still feeding a card, which is how a warm start that
+/// was fine at the desk turns into a minute of slow frames after one Alt-Tab.
+/// Both bits are claimed here with a zero state, which says: these two
+/// throttles are ours to refuse, and we refuse them. Process-wide, for the
+/// whole run.
 pub fn use_console_timers() {
     use windows_sys::Win32::Media::timeBeginPeriod;
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
-        ProcessPowerThrottling, SetProcessInformation,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetProcessInformation,
     };
     let keep = PROCESS_POWER_THROTTLING_STATE {
         Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+            | PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
         StateMask: 0,
     };
     // SAFETY: plain process settings; `keep` outlives the call.
