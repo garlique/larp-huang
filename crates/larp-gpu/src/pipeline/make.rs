@@ -36,6 +36,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::Shader;
+use super::cullchain;
 use super::host::{GraphicsState, HostPipeline};
 
 /// What a host pipeline is made from, and the host pipeline once made.
@@ -1326,7 +1327,13 @@ fn queue(p: &Arc<Pending>) {
     // One made and released already has its blob: its first draw makes it,
     // unless the title created it during its world's load: a blob on disk
     // is not a live pipeline, so that one is made and kept now.
-    if queue_skips_warmed(p.warmed.load(Ordering::Relaxed), p.world.load(Ordering::Relaxed)) {
+    if queue_skips_warmed(p.warmed.load(Ordering::Relaxed), p.world.load(Ordering::Relaxed))
+        // A pipeline of the culling chain is queued now rather than left to its
+        // first draw: it is entered once a frame from the title's own sequence,
+        // and a frame that finds it unmade runs its dispatches on the counts the
+        // programs before it did not write (crate::pipeline::cullchain).
+        && !(cullchain::asked() && cullchain::of(&p.shaders))
+    {
         return;
     }
     if super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
@@ -2617,6 +2624,16 @@ fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
 
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
+        // The culling chain is made whatever a switch named out: nothing draws
+        // those programs, so the only thing that says whether they are needed is
+        // the frame's indirect counts, and leaving one out is trees and props
+        // running on another frame's numbers (crate::pipeline::cullchain).
+        if cullchain::asked() && cullchain::of(shaders) {
+            if let Some(name) = shaders.iter().find_map(|s| cullchain::name(&s.container)) {
+                cullchain::note_left_out_asked(name);
+            }
+            return None;
+        }
         return Some("named in LARP_LEAVE_OUT");
     }
     if amd_glass_left_out(shaders) {
