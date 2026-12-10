@@ -803,7 +803,11 @@ fn pipeline_wait_budget() -> Option<Duration> {
 fn waits_for_all() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = HEARTBEAT.load(Ordering::Relaxed) != 0;
+        // (A build whose watchdog is fed can afford the wait. LARP_WAIT_PIPELINES
+        // says take it anyway, which is the only way to compare waiting with not
+        // waiting on one build of one title.)
+        let on = HEARTBEAT.load(Ordering::Relaxed) != 0
+            || crate::harvest::on(crate::harvest::WAIT_PIPELINES, false);
         tracing::info!(
             on,
             "pipelines: draws and dispatches wait for every pipeline being made, however long (where the title's \
@@ -1347,11 +1351,25 @@ fn queue_skips_warmed(warmed: bool, world: bool) -> bool {
     warmed && !world
 }
 
+/// `LARP_LAZY_PIPELINES=1`: make only the pipelines a draw or dispatch asks for.
+/// The listed preload and the queueing at creation both stop, so a run reaches the
+/// frame it is being rebuilt for in about a minute instead of after a batch of tens
+/// of thousands of compiles - a development switch for compiler work. Every
+/// pipeline it does not make at creation is made by the first draw that wants it,
+/// with the wait [`waits_for_all`] gives it, so the picture is right and the first
+/// frames of new territory are the ones that pay.
+fn lazy_pipelines() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::harvest::on(crate::harvest::LAZY_PIPELINES, false))
+}
+
 /// At the title's creation of a pipeline: the one with its key, queued for
 /// the workers. The first creation starts the listed ones ([`listed`]).
 pub(crate) fn created(p: Pending) -> Arc<Pending> {
     static LISTED: std::sync::Once = std::sync::Once::new();
-    LISTED.call_once(listed);
+    if !lazy_pipelines() {
+        LISTED.call_once(listed);
+    }
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
     // The world's load (after the menu's hold, before the render phases):
@@ -1372,7 +1390,9 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     {
         p.world.store(true, Ordering::Relaxed);
     }
-    queue(&p);
+    if !lazy_pipelines() {
+        queue(&p);
+    }
     // `LARP_QUAD_PREWARM`: a creation before the render phases (the menu's
     // set, the world's load) has its quad mask variant queued with it, so
     // that the hold and the load make both, and keep it (`keeps_quad_variant`,
