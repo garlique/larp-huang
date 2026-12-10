@@ -33,6 +33,8 @@ stays a warning on the paper that ships.
 | **V-12** a voice stops re-walking its packet for every XMA frame | `c1045216` | none: the decode is asserted byte-identical, so there is nothing to turn off |
 | **V-23** the driver's own compile threads moved per phase | `b9b131e9` | `LARP_THROTTLE_NV_COMPILER=1` (their own measurement says off is safer — A/B decides) and `LARP_NV_COMPILER_PRIO` |
 | **V-11 (half)** display and system kept awake while the title runs | `6fbd60b8` | none — the claim is made where the player's window is made; the other half of `#96`/`#121` (exit when the window dies) is not in |
+| **V-17 turned into** the write-watch answer sized by the reported step | `8bde9a88` | none — same arithmetic either way, one retry if the report misleads; `C::Watches`/`C::WatchUs` show it |
+| **V-24** `[profile.harvest]`, `lto = "fat"`, `codegen-units = 1` | `8ed9c210` | build with `--profile harvest` and run that binary; `x86-64-v3` is deliberately not in it |
 
 Both are `Cache: NONE`, `cargo test -p larp-hle -p larp-gpu` green (378 + 594), diagnostics
 build clean, **not yet run in game** — which is what the A/B against `main` is for.
@@ -295,21 +297,32 @@ The dry run found the quadratic walk: `larp-formats/src/xma.rs:220 next_frame` s
 - **Gate:** no shard lands unless a test proves last-writer-wins across shards *and* against
   `older_meet`. **Cache:** NONE. **Risk:** med-high. **Effort:** L.
 
-### V-17 · `shadow::cold_skip` — O(1) skip of chunks nothing was written into — **best value/risk ratio in Tier B**
-- **Them:** 391 lns. Per journal shard, a monotonic mark per 2 MiB chunk (32 × 64 KiB pages);
-  a copy remembers the mark from the last walk that found the chunk wholly fresh, and skips
-  it in O(1) while the mark has not moved. `LARP_COLD_SKIP=0|1|alt`.
-- **Us, verified:** this lands on a real hot walk: `shadow.rs:3242 copy_stale` and
-  `:3146 copy_stale_pieces` iterate `for page in first..=last` against the journal's
-  `written` list, and `watch.rs:30 Journal` holds `written: BTreeMap<page, asking>` +
-  `ahead`/`ask_once` range memoisation + `LARP_DIRTY_4K`-free `GetWriteWatch`
-  (`watch.rs:384 ask_kernel`). This is the same cost our own notes measured ("an unwatched
-  copy's whole buffer is what cost some 30 ms a frame, and 14 GB a frame").
-- **Do not** also take their `LARP_DIRTY_4K` mask memo — it is the same problem from the
-  other end; pick one after a profile.
-- **Risk:** med-high — `shadow`/`watch` are what upstream hardened in `#5538`/`#5561`/`#5591`;
-  rebase onto that (already in `main`) and keep the write-lock balance those fixes were
-  about. **Cache:** NONE. **Effort:** L.
+### V-17 · `shadow::cold_skip` — **what the mechanism actually is here, and what landed instead**
+The dry run of this one changed the item. Their cold_skip skips a *dense per-page
+walk* of the refresh range. Our journal does not do that walk: `written` is a sparse
+`BTreeMap<page, asking>` (`watch.rs:34`), `writes_into` returns only the pages with a
+note, and `ask_once` already coalesces one kernel ask per submission
+(`watch.rs:274`) — which is the memo their chunk marks are for. Porting the marks
+would be a second memo over a walk we do not have.
+
+What we *were* doing wrong, and now fixed (`8bde9a88`), is in the same instruction:
+the answer buffer was reserved at one entry per 4 KiB while the kernel answers one
+per allocation granularity — 16× the room, two megabytes resized and zeroed per
+64 MiB ask, and `found` never shrinks. The step is now remembered from the API's own
+report and the ask is sized by it, with one wide retry as the whole safety.
+
+**Remaining gate, on numbers we already collect:** if a diagnostics drive shows
+`C::WatchUs` dominating `C::Checked`/`C::Unchanged` even at the right size, then
+there is a per-page cost to skip after all and the chunk marks come back as their own
+item with that profile attached. Until then the marks stay unported — not dismissed,
+waiting on the run.
+(Their 391 lns: per journal shard a monotonic mark per 2 MiB chunk, and a copy
+remembers the mark from the last walk that found the chunk wholly fresh. Our
+`copy_stale` (`shadow.rs:3242`) and `copy_stale_pieces` (`:3146`) walk
+`for page in first..=last` over the *asked* range against that sparse list, so the
+skippable work is bounded by what was asked, not by the copy — see the item above.
+Their `LARP_DIRTY_4K` mask memo is the same problem from the other end: pick one, and
+only after the profile.)
 
 ### V-18 · `descriptor::setnames` — named placed-view records
 - **Them:** 229 lns: a compact record = ring slot + epoch, a slot reusable after 300 idle
