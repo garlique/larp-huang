@@ -149,6 +149,12 @@ fn name(upscaler: u32) -> &'static str {
 fn upscaler_of(taken: u64) -> u32 {
     (taken >> UPSCALER_SHIFT) as u32
 }
+/// Whether the upscaler that answers now lets DLSS (and so DLSS Ray
+/// Reconstruction) drive the picture: what `crate::dlssrr` asks before it
+/// captures a G-buffer for a guide that nothing would read.
+pub(crate) fn upscaler_allows_dlss() -> bool {
+    upscaler_of(taken()) == DLSS
+}
 
 /// The upscaler asked for, as it can answer: the default is DLSS where it
 /// is ready, else FSR where it is, else the title's own; one asked that is
