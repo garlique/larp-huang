@@ -1670,6 +1670,11 @@ fn progress() {
         let mut commit_warning_active = false;
         loop {
             std::thread::sleep(Duration::from_millis(250));
+            // The host's own compile threads, put where this phase of the run
+            // wants them (they are the work during a hold and a stranger's in
+            // play). It repeats itself at most every five seconds, so a tick that
+            // changes nothing costs a load.
+            crate::nvcompiler::sweep(holding_input());
             if (keep_graphics_pipelines() || keep_drawn_pipelines_enabled())
                 && last_commit_sample.elapsed() >= COMMIT_SAMPLE_INTERVAL
             {
