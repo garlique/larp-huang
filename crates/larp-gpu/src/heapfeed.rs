@@ -1060,7 +1060,6 @@ impl Feed {
             in_place_count(in_place::BYTES, (to - from) as u64);
             return Ok(());
         }
-        let len = (to - from) as u64;
         let byte_len = to - from;
         debug_assert!(byte_len > 0);
         if coalesce_on() && byte_len <= SMALL_MAX {
