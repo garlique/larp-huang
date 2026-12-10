@@ -49,7 +49,7 @@ the same name in this tree - which is why ports are ports and not reinterpretati
 
 ### Do not ration the work: there is no context problem here
 An earlier pass of this branch hedged and left queue items unstarted because it judged
-its own remaining context too small to finish a port - `placeline`, `sendprep`, the
+its own remaining context too small to finish a port - `placeline` (since landed, `746bc4a8`), `sendprep`, the
 journal sharding and the `thin` COM pinning were each waved off as too large for the
 budget left, and one of them was dressed up as "XL". That judgement was wrong and it
 cost commits. This session's context is about 1M tokens (yarn-scaled from a 260k base);
@@ -112,48 +112,58 @@ What is still inline, and exactly why:
 - `ExecuteIndirect` - its argument list is values, but the state's answer ("did it
   run?") feeds the dropped-indirect reporting, and a deferred call cannot answer at the
   call.
-vodka's v0.5.2 answers the first group with **COM pinning**: every object pointer
-recorded into a deferred list gets an `IUnknown::AddRef` on the title's thread and is
-released when the translation finishes or the batch is dropped (`list/thin.rs` there,
-plus its test `deferred_recording_pins_com_objects_until_drop`). That is the next piece
-here: pin in `defer()`, carry the pinned pointers on the chunk, release in
-`Chunk::run_with`'s tail (and on the panic path, which the existing `ReleaseClaim`
-already models), then move `SetPipelineState`'s handle, the resource binds and the
-clears onto the stream. Note our `Call::SetPipeline` already stores a COM pointer and
-is **not** pinned - it inherits the inline path's assumption that the title keeps the
-pipeline alive; the pinning work should cover it.
+Their v0.5.2 answered the first group with **COM pinning** - every object pointer
+recorded into a deferred list `AddRef`-ed on the title's thread and released when the
+translation finishes or the batch is dropped - after shipping their deferral without it
+and eating a `nvwgf2umx.dll` access violation on minimise. That is `e095e377` here, and
+it went in with the first call that carries an object rather than after the twelfth:
+`Call::SetPipeline` is the only kind of deferred call with a title object in it, the
+reference is taken by the stream under the same lock that publishes the call (so a
+worker that claims the chunk the instant it appears cannot give back a reference nobody
+took yet), and it is given back through the object's own release after the call has run.
+Which calls need a reference is one function, `Call::pinned`, and only the stream reads
+it - an entry point that had to remember to pin is an entry point that will forget. A
+replay that panics part-way leaves the references of the calls it never reached pinned:
+a leak rather than a use-after-free, which is the direction the other panic paths in
+this area already take.
+
+What that unblocks, still unstarted: `SetPipelineState`'s handle is now safe to defer
+with the rest of the state, and the resource binds and clears can follow once the
+pointer they carry is pinned the same way.
 
 ### The queue, with the reason for each
-1. **COM pinning, then the object-taking calls on the stream** - as above; biggest
-   remaining CPU lever in the deferral family, and it also closes the one lifetime
-   assumption we already shipped.
-2. **`blobs.rs` byte-gated writer queue** (vodka v0.5.2, their PR #153): bounded
-   queued-blob bytes at `min(256 MiB, commit headroom / 8)` with a `Condvar` the
-   *creating* threads wait on, while a title thread never waits. Our `blobs.rs` counts
-   `queued_writes()` but bounds nothing, so a cold start with 6 workers can queue every
-   blob of a 90k-pipeline batch in RAM. That is a stability fix we do not yet have.
-3. **`cardmem/placeline` (`LARP_PLACE_MOVE`)** - revisit large read-only shadows that
-   fell to system memory. Our tree has a stronger read-only signal than their `Mark`:
-   `Card::before` is only `Some` once shader writes are declared for the copy, and our
-   bind path already passes `Ask::sized(Who::Vertex / Who::Index)` into
-   `Shadow::refresh`, which is where their `place.asked(who)` hook sits. Six-plus
-   sites in `shadow.rs`/`cardmem.rs`; do it as one careful pass, not in pieces.
-4. **`host::sendprep`** - split one submission at dependency-closed boundaries so the
-   card runs the first group while the CPU prepares the second. Our predicates exist
-   (`host.rs` `Flight`, `flights_write`, `sends_signal`, the compute-flight ordering);
-   it is the largest single CPU item left and needs `LARP_DEFER_LISTS` settled first,
-   because both move work off the submitting thread.
-5. **journal sharding + region epochs (`LARP_LIGHT_REFRESH`, `LARP_EPOCH_SHIFT`)** -
-   their `watch.rs` now shards the journal 64 ways and keeps per-64 KiB-block epochs.
-   Ours is one `RwLock<Journal>`, and the cold skip and the 4 KiB masks both added
-   traffic to it. Port the sharding first (mechanical, but per-shard `asked` counters
-   must stay page-local, which they are), then the epochs.
-6. **`descriptor::setnames` (`LARP_VIEW_SHAPES`)** - a ring of temporary placed-view
+Three items that were in this queue have landed: **COM pinning** (`e095e377`, section
+above), the **byte-gated blob-writer queue** (`b47d6db3`, `LARP_BLOB_QUEUE_GATE`), and
+**`cardmem::placeline`** (`746bc4a8`, `LARP_PLACE_MOVE`). What is left, in the order
+that pays:
+
+1. **`host::sendprep`** - split one submission at dependency-closed boundaries so the
+   card runs the first group while the CPU prepares the second. Our predicates are all
+   there (`host.rs` `Flight`, `flights_write`, `sends_signal`, the compute-flight
+   ordering, `plan_card_order`); read their `host/sendprep.rs` (756 lines) against our
+   `submit`/`run_list` path. Two things have changed since this item was last priced:
+   `LARP_DEFER_LISTS` is settled enough to build on, and `cardmem::placeline::mover`
+   now runs under the submission lock before any flight is planned, which the split
+   must not starve.
+2. **journal sharding, then the region epochs** (`LARP_LIGHT_REFRESH`,
+   `LARP_EPOCH_SHIFT`) - our `watch::JOURNAL` is still one `RwLock`, and the two
+   features this branch added to it (the cold skip's chunk marks, the 4 KiB sub-page
+   bits) both put more traffic under that lock from more threads. Their `watch.rs`
+   shards it 64 ways by page stripe, with a pending-note protocol so a note cannot pass
+   a read of the journal. Sharding first: the epochs are a different idea (skip whole
+   regions by a per-block counter) and only pay off once the lock is not the thing being
+   contended.
+3. **`descriptor::setnames`** (`LARP_VIEW_SHAPES`) - a ring of temporary placed-view
    names with epoch recycling. Ours already keeps the permanent shape table
-   (`descriptor.rs:539-569`); theirs is the second lifetime policy on top. Gated on the
+   (`descriptor.rs:539-569`); theirs is the second lifetime policy on top of it. Read
+   their `descriptor/setnames.rs` (229 lines) against our `descriptor/host.rs`
+   `make_from`/`View::Placed` and the shape numbering, and gate the work on the
    descriptor-make counters showing make cost on the frame's critical path.
-7. **`LARP_HEAP_SCATTER`**, `LARP_RESIDENCY_PRIORITY` follow-ups, and the V-25
-   comment-insensitive translator hash (a cache-churn reducer, not perf).
+4. **`LARP_HEAP_SCATTER`** (one compute dispatch scattering many small uploads), the
+   residency and texheap follow-ups from their v0.5.2 list, and the V-25
+   comment-insensitive translator hash (cache-churn, not frame time).
+5. **The object-taking list calls**, now that the pinning exists: `SetPipelineState`'s
+   handle with the rest of the state, then the binds and the clears.
 
 ### Deliberately not taken, with the reason
 - **XeSS SR/FG, their Tauri launcher, vendored `libdeflate`/`libopus`** - product
@@ -193,6 +203,11 @@ what this environment would do about each.
 ### Shipped, newest first
 | Commit | What went in |
 | --- | --- |
+| `746bc4a8` | **`LARP_PLACE_MOVE`** - a large read-only copy of title memory that the card refused at the moment it was made is offered to the card again once something has read it: their `Mark` state machine (a use that only reads says the card would want these bytes closer; a copy or a fill moving bytes *in* does not), one pass a frame within 64 MiB under the submission lock before any flight is planned, GPU-written copies ended for good, and GPU-owned copies (upload, taken, fed heap, readback, piece) refused twice over. `Ask::who` is kept in plain builds from here, because that distinction is policy and not only reporting |
+| `b47d6db3` | **`LARP_BLOB_QUEUE_GATE`** - the blob writer's queue holds at most an eighth of the commit headroom (16 MiB floor, 256 MiB cap): a pipeline worker that would exceed it waits up to five seconds for room, a title thread's blob is dropped rather than queued, and the offline preparation says so as a count of waiting threads. Their #149 was a cold start exhausting 32 GB of RAM; our queue counted its bytes and bounded nothing |
+| `e095e377` | **COM references for deferred calls** - a call written down for a translate thread that carries one of the title's objects now holds a reference to it until it has run, taken by the stream under the lock that publishes the call and given back through the object's own release; `Call::pinned` is the one place that says which kinds of call carry an object, and its test is the truth table |
+| `5e53e495` | **RT compactability across in-place updates** - the user-visible bug their v0.5.2 fixed and this tree also had: `record_jobs` stored the update's stripped `ALLOW_COMPACTION` flag as the structure's eligibility, so a later compaction copy was refused or made full-size into a range sized for the compacted form. Their rule, their truth table |
+| `56cc2dad` | `LARP_USES_MRU` - a list stops locking and hashing its named-use map to change nothing when the same texture is bound again, with `mru_covers` as the rule and a truth table for it |
 | `5e53e495` | **RT compactability across in-place updates.** A user-visible bug this tree shared with them: an in-place acceleration-structure update's call has `ALLOW_COMPACTION` stripped (by design - the update's prebuild has no compacted-size query, and asking for one on an update is a documented NVIDIA hang), and we stored that stripped flag on the structure, so a later compaction copy was refused as unflagged or made full-size into a range sized for the compacted form. Visible as the title's own geometry vanishing when it is shot at or crashed into, plus ray-tracing copy refusals. Their rule and their truth table |
 | `90bf133f` | `LARP_TEX_BLOCK_MB` - placed-texture heap size chosen once from the card's budget (64 MiB, or 32 on a card under 10 GiB), and carried on the allocator so the growth check and the startup line read the size actually in use |
 | `a895b7de` | a list that never deferred a call no longer takes the stream's mutex on its way to the host list - removing a lock this feature had itself added |
@@ -286,6 +301,12 @@ the single list, and each gate reads its name from `harvest::DEFER_LISTS` and fr
 | `LARP_WAIT_PIPELINES` | off | force the wait-for-everything path on any build | `b4884e64` |
 | `LARP_ARENA_KEEP` | 256 MiB | idle upload arenas stay committed between loads | `e4992071` |
 | `LARP_HEAP_GAP` | 2048 B | how far apart two fed-heap announcements may be and still merge | `5fbe6e49` |
+| `LARP_USES_MRU` | on | a list stops locking and hashing its named-use map on a repeat bind of the same texture | `56cc2dad` |
+| `LARP_TEX_BLOCK_MB` | the card's own (64 MiB, 32 under 10 GiB) | the placed-texture heaps' block size, chosen once from the card's budget | `90bf133f` |
+| `LARP_BLOB_QUEUE_GATE` | on | the blob writer's queue holds at most an eighth of the commit headroom; makers wait for room, a title thread's blob is dropped rather than piled up | `b47d6db3` |
+| `LARP_PLACE_MOVE` | on | a large read-only copy the card refused when it was made is offered to the card again, once a frame, when something has read it | `746bc4a8` |
+| - (no switch; part of `LARP_DEFER_LISTS`) | - | a deferred call that carries a title object holds a reference to it until the call has run | `e095e377` |
+| - (no switch; correctness) | on | an in-place RT build update keeps the structure's compactability | `5e53e495` |
 | - (no switch) | on | the write-watch answer sized by the kernel's reported step | `8bde9a88` |
 | - (no switch) | on | display and system kept awake for the run | `6fbd60b8` |
 | - (no switch) | on | MXCSR FTZ+DAZ on title threads (`LARP_DENORMALS=keep` to undo) | `67bad1de` |
