@@ -142,6 +142,14 @@ struct List {
     /// The calls written down for our threads to translate, made on the first one
     /// (crate::list::thin); none, until a call is written down.
     thin: std::sync::Mutex<Option<std::sync::Arc<thin::Stream>>>,
+    /// Whether [`List::thin`] holds a stream: set once, with the stream. Every
+    /// call that reaches the list's host side has to let anything written down
+    /// before it run first, and a list that has never had a call written down has
+    /// nothing to wait for - so the wait asks this before it takes the stream's
+    /// lock. (A list whose stream is empty still takes the lock and finds the
+    /// stream settled: that is the common case once the title is recording, and
+    /// the lock is the same one the write-down already pays.)
+    thin_open: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Default)]
@@ -189,6 +197,9 @@ fn stream_of(this: This) -> Option<std::sync::Arc<thin::Stream>> {
     let mut held = list.thin.lock().unwrap_or_else(|e| e.into_inner());
     if held.is_none() {
         *held = Some(std::sync::Arc::new(thin::Stream::new(this.cast())));
+        // (Last, so any thread that sees the flag set also sees the stream the
+        // lock holds; the flag can only under-report, never over-report.)
+        list.thin_open.store(true, std::sync::atomic::Ordering::Release);
     }
     Some(std::sync::Arc::clone(held.as_ref()?))
 }
@@ -206,8 +217,15 @@ fn settle(this: This) {
     if !thin::deferred() {
         return;
     }
-    let held = // SAFETY: the title passes one of our lists.
-        unsafe { &*this.cast::<List>() }.thin.lock();
+    let list = // SAFETY: the title passes one of our lists.
+        unsafe { &*this.cast::<List>() };
+    if !list.thin_open.load(std::sync::atomic::Ordering::Acquire) {
+        // (Nothing has ever been written down on this list: there is nothing that
+        // could be waiting to run, and the lock below is one every hooked call
+        // would pay for the sake of a stream that does not exist.)
+        return;
+    }
+    let held = list.thin.lock();
     if let Ok(guard) = held {
         if let Some(stream) = guard.as_ref() {
             stream.settle();
@@ -1093,6 +1111,7 @@ fn new_list(
         syncs: std::sync::atomic::AtomicU32::new(0),
         open_events: std::sync::Mutex::new(OpenEvents::default()),
     thin: std::sync::Mutex::new(None),
+    thin_open: std::sync::atomic::AtomicBool::new(false),
     });
     object::hand_out(LIST, list, iid, &LIST_IIDS, out)
 }
@@ -3451,6 +3470,7 @@ mod pix_table_tests {
             syncs: std::sync::atomic::AtomicU32::new(0),
             open_events: std::sync::Mutex::new(OpenEvents::default()),
             thin: std::sync::Mutex::new(None),
+            thin_open: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
