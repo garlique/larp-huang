@@ -7337,6 +7337,38 @@ impl State {
                 },
             }),
         );
+        // The ray guide snapshot, from rickestrickster's fork: the title's ray
+        // accumulation dispatch (named by its program hash) reads out the
+        // specular-hit distance, the ray-tracing noise-reduction input, the ray
+        // buffer and the camera constant buffer, from fixed slots of its two
+        // descriptor tables. Ray Reconstruction asks for those three guides; with
+        // only the MRT pass noted it runs without them (has_hit_distance=false).
+        if kind == DISPATCH
+            && crate::dlssrr::wanted()
+            && p.stages.first().is_some_and(|s| s.shader.hash == "71883e40620a567a")
+        {
+            let view_at = |slot: usize, dwords: u64| -> Option<crate::descriptor::View> {
+                let Root::Table(base) = *self.roots_ref(true).get(slot)? else { return None };
+                crate::descriptor::view(base + dwords * 4)
+            };
+            let srv_at = |slot: usize, dwords: u64| -> Option<usize> {
+                match view_at(slot, dwords)? {
+                    crate::descriptor::View::Shader(r, _) => Some(r),
+                    _ => None,
+                }
+            };
+            if let (Some(vectors), Some(depth), Some(hit_src)) =
+                (srv_at(0, 528), srv_at(0, 448), srv_at(1, 16))
+            {
+                let rt_nr_src = srv_at(1, 88).unwrap_or(0);
+                let ray_buf = view_at(1, 8).and_then(|v| crate::descriptor::host::buffer_range(&v));
+                let cam_cbv = view_at(1, 152).and_then(|v| match v {
+                    crate::descriptor::View::Constant(addr, len) => Some((addr, u64::from(len))),
+                    other => crate::descriptor::host::buffer_range(&other),
+                });
+                crate::dlssrr::snapshot_hit_distance(list, vectors, depth, hit_src, rt_nr_src, ray_buf, cam_cbv);
+            }
+        }
         #[cfg(feature = "diagnostics")]
         let cells = if kind == DISPATCH { None } else { self.cells_before(list) };
         #[cfg(feature = "diagnostics")]
