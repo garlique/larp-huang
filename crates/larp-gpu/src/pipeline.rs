@@ -1016,6 +1016,13 @@ pub fn stacks_at_stall(dump: fn()) {
     crate::stall::stacks_with(dump);
 }
 
+/// A thread whose pipelines' blobs go to the writer thread may wait for room in that
+/// queue: the pipeline workers call it themselves as they start, and the offline
+/// preparation (`apps/larp`'s `translate --pipelines`) calls it for its own threads.
+/// Every other thread - a title thread whose draw is waiting on the pipeline - waits
+/// for none, and its blob is simply not kept ([`blobs::waits_for_room`]).
+pub use blobs::waits_for_room;
+
 pub use make::configure_graphics_pipeline_residency;
 
 /// Keeps compiled host pipelines, and the list of the pipelines the title

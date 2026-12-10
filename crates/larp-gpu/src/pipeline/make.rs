@@ -591,6 +591,13 @@ pub fn configure_graphics_pipeline_residency(keep: bool) {
     }
 }
 
+/// The commit headroom Windows reports for this machine, or `None` when it cannot
+/// be read: what the pipeline blob writer's queue caps the bytes it holds at
+/// ([`super::blobs::queue_cap`]).
+pub(crate) fn commit_headroom() -> Option<u64> {
+    SystemCommit::sample().map(|commit| commit.headroom())
+}
+
 fn keep_graphics_pipelines() -> bool {
     KEEP_GRAPHICS_PIPELINES.get().copied().unwrap_or(false)
 }
@@ -2240,7 +2247,11 @@ fn workers() -> bool {
             }
             let spawned = builder.spawn(move || {
                     register_worker(i);
-                    keep_unthrottled();
+                    keep_unthrottled();                    // (A worker's blob may wait for room in the writer's queue:
+                    // this thread has nothing else to do, and no draw is standing
+                    // on the pipeline whose blob it is handing over.
+                    // `super::blobs::waits_for_room`.)
+                    super::blobs::waits_for_room();
                     // Its lock and mark ([`PRIORITY_LOCKS`], [`BOOSTED`]); a
                     // worker past them has its own, which no waiter raises by.
                     let spare = (Mutex::new(()), AtomicU8::new(BOOST_NONE));

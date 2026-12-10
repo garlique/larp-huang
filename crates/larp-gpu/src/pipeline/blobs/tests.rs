@@ -554,3 +554,70 @@ fn stale_scratch_folders_from_earlier_runs_are_swept() {
     drop(scratch);
     let _ = fs::remove_dir_all(root.join(&own));
 }
+
+/// The queue's cap follows the machine, within bounds: an eighth of the headroom,
+/// never so little that a single large blob could never be admitted, and never more
+/// than a quarter gigabyte of residency no matter how much room the PC reports.
+#[test]
+fn the_blob_queue_caps_itself_to_the_machine() {
+    let (mib, gib) = (1u64 << 20, 1u64 << 30);
+    assert_eq!(queue_cap(None), QUEUE_CAP, "no headroom read: the full cap");
+    assert_eq!(queue_cap(Some(64 * gib)), QUEUE_CAP, "a PC with more room than the cap needs");
+    assert_eq!(queue_cap(Some(gib)), gib / 8, "an eighth of what is left");
+    assert_eq!(queue_cap(Some(0)), QUEUE_FLOOR, "nothing left: still a blob's worth");
+    let mut last = 0;
+    for headroom in (0..=8 * gib).step_by(64 * mib as usize) {
+        let cap = queue_cap(Some(headroom));
+        assert!((QUEUE_FLOOR..=QUEUE_CAP).contains(&cap), "inside the bounds at {headroom}");
+        assert!(cap >= last, "more headroom never means less queue room");
+        last = cap;
+    }
+}
+
+/// A producer that cannot get room waits, and goes on the moment the writer gives
+/// bytes back; a producer with no patience is refused at once, and nothing is counted
+/// that was never handed over.
+#[test]
+fn producers_wait_for_room_and_go_on_when_the_writer_drains() {
+    use std::thread;
+    use std::time::Instant;
+    use std::sync::Arc;
+    let gate = Arc::new(ByteGate::new());
+    let cap = 100u64;
+    assert!(gate.acquire(60, cap, Duration::from_secs(1)), "the first producer fits");
+
+    // (A producer with no patience is refused at once, and its bytes are never
+    // counted: the refusal is the whole point of a title thread's path.)
+    assert!(!gate.acquire(60, cap, Duration::ZERO), "no patience, no room");
+    assert_eq!(gate.queued(), 60, "the refused bytes were never counted");
+
+    let late = {
+        let gate = Arc::clone(&gate);
+        thread::spawn(move || {
+            let began = Instant::now();
+            let got = gate.acquire(60, cap, Duration::from_secs(5));
+            (got, began.elapsed())
+        })
+    };
+    thread::sleep(Duration::from_millis(20));
+    gate.release(60);
+    let (got, waited) = late.join().unwrap();
+    assert!(got, "the waiting producer got room when the writer drained");
+    assert!(waited >= Duration::from_millis(10), "and it waited rather than spinning");
+    gate.release(60);
+    assert_eq!(gate.queued(), 0, "both producers' bytes are back");
+}
+
+/// A queue that holds nothing admits a blob larger than the cap: otherwise a single
+/// pipeline with a big blob would wait out its patience for room that no writer can
+/// ever make for it.
+#[test]
+fn a_blob_larger_than_the_cap_is_written_rather_than_refused() {
+    let gate = ByteGate::new();
+    assert!(gate.acquire(10_000, 100, Duration::ZERO), "admitted while the queue is empty");
+    assert_eq!(gate.queued(), 10_000);
+    assert!(!gate.acquire(1, 100, Duration::ZERO), "and now the cap really does bind");
+    gate.release(10_000);
+    assert_eq!(gate.queued(), 0, "a release of what was taken empties it");
+}
+
