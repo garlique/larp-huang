@@ -34,7 +34,8 @@ stays a warning on the paper that ships.
 | **V-23** the driver's own compile threads moved per phase | `b9b131e9` | `LARP_THROTTLE_NV_COMPILER=1` (their own measurement says off is safer — A/B decides) and `LARP_NV_COMPILER_PRIO` |
 | **V-11 (half)** display and system kept awake while the title runs | `6fbd60b8` | none — the claim is made where the player's window is made; the other half of `#96`/`#121` (exit when the window dies) is not in |
 | **V-17 turned into** the write-watch answer sized by the reported step | `8bde9a88` | none — same arithmetic either way, one retry if the report misleads; `C::Watches`/`C::WatchUs` show it |
-| **V-24** `[profile.harvest]`, `lto = "fat"`, `codegen-units = 1` | `8ed9c210` | build with `--profile harvest` and run that binary; `x86-64-v3` is deliberately not in it |
+| **V-24** `[profile.harvest]`, `lto = "fat"`, `codegen-units = 1` | `8ed9c210` | build with `--profile harvest` and run that binary; `x86-64-v3` is deliberately not in it. Both built here: `release` 19,120,128 B in ~1 min, `harvest` 17,971,712 B (6 % smaller) in 6m10s |
+| **V-14 stage 1** value-only list calls written down, six workers translate them | `7c24f380` | `LARP_DEFER_LISTS=1` vs unset — read `preparing`, the 1 % low, and the `deferred list calls:` line |
 | **V-16 (first half)** the fed heap bridges small announcements at the measured width, and `LARP_HEAP_GAP` | `5fbe6e49` | `LARP_HEAP_GAP=512` (the old width) or `0` (no bridging) vs unset; `preparing`'s copy records are the number |
 
 Both are `Cache: NONE`, `cargo test -p larp-hle -p larp-gpu` green (378 + 594), diagnostics
@@ -195,7 +196,14 @@ rather than on a grep.
   `set_own_thread_priority`, `boost_maker`), so only the per-thread throttling state is new.
 - **Cache:** NONE. **Risk:** low. **Effort:** S. **Best first commit on this branch.**
 
-### V-08 · Bounded card wait (`off|report|watchdog`)
+### V-08 · ~~Bounded card wait~~ — **the report half is already ours, and better**
+`copystat::card_waited` histograms every submission's card wait into under-2/2-8/8-32/
+over-32 ms buckets, attributes them by which lists ran, keeps the longest one, and
+`stall::Doing::CardWait` names the wait in the stall report — more than their `report`
+mode. The `watchdog` half would replace a wait, which is a pacing change: not taken,
+and not needed until a profile shows an unbounded card wait costing a frame.
+
+### The original V-08 note
 - **Them:** `host/cardwait.rs` (89): a bounded `WaitForSingleObject` with a report mode.
 - **Us, verified:** we measure card waits (`copystat.rs:285 card_waited`,
   `host.rs:11860`, `stall.rs:42 Doing::CardWait`, `LARP_WAIT_SPIN_US` capped at 200 µs) but
@@ -203,7 +211,12 @@ rather than on a grep.
   wait is a pacing change and the pacer was just reworked upstream (`#5629`, `#5673`).
 - **Cache:** NONE. **Risk:** med. **Effort:** S.
 
-### V-09 · ~~`LARP_PIPELINE_WORKERS`~~ — **already ours, under another name**
+### V-09b · the commit-headroom brake — **landed (`5a655bea`, `LARP_PIPELINE_THROTTLE`)**
+The part of their `#129` that was not already here: the low-headroom sample now brakes
+the workers (they stop taking a compile, counted and said each way) instead of only
+warning.
+
+### V-09a · ~~`LARP_PIPELINE_WORKERS`~~ — **already ours, under another name**
 The dry run said the explicit worker count was the gap. It is not:
 `worker_count()` (`pipeline/make.rs:2040-2058`) already reads `LARP_PRELOAD_THREADS`
 (or `LARP_PRELOAD_CPU`) and takes `low`, `medium`, `high`, `max` **or a plain number**,
@@ -211,7 +224,15 @@ applied to both the steady and the hold count. Their `LARP_PIPELINE_WORKERS` is 
 dial. Adding a second name for it is the env-var sprawl `AGENTS.md` refuses, so this
 closes with nothing to port — the name to use in §1 measurements is `LARP_PRELOAD_THREADS`.
 
-### V-10 · Stall and crash forensics
+### V-10 · ~~Stall and crash forensics~~ — **already ours, in a sharper form**
+`LARP_STALL_S` already defaults to **20 s** (their number), `LARP_STACKS=<s>[,<s>…]`
+takes several timeouts and dumps every thread's stack, and `LARP_STACKS_AT_KILL=1`
+dumps on the watchdog's first write. Their `0xE06D7363` row has no place in our table:
+`KNOWN_ENDS` is keyed by the title's **assert RVAs** with per-site advice (nine entries,
+from the UI render-target pool assert at `+0x247AF2D` to the streaming deadlock check),
+which says more than an exception code would. Nothing to port.
+
+### The original V-10 note
 - **Them:** thread stacks captured at 20 s (before the title's 30 s watchdog),
   `0xC0000005`-watchdog classification, pagefile OOM named as `os error 1455`, `RT-HOST`
   noise off stderr.
@@ -250,7 +271,21 @@ The dry run found the quadratic walk: `larp-formats/src/xma.rs:220 next_frame` s
 
 ## 3. Tier B — the performance architecture; needs the A/B to be believed
 
-### V-14 · `list::thin` — deferred, thread-translated command lists
+### V-14 · `list::thin` — **stage 1 landed (`7c24f380`, `LARP_DEFER_LISTS`)**
+Landed as far as it is sound without snapshotting pointer arguments: the stream, the
+claim/wait protocol, six workers, the `host_list` settle choke point, five value-only
+call families (draw, indexed draw, dispatch, dispatch-x, mesh dispatch), the backlog
+refusal, and 6 tests on the protocol. Default off.
+**Next stages, in order:** (1) argument snapshots — a viewport array, a barrier array,
+an RTV/DSV handle list and a root-32-bit-constant span each get a byte copy appended
+to the stream, which is what lets the pointer-taking calls join; (2) `SetPipelineState`
+after resolving the title object to its host pipeline at record time (the object itself
+could be released before our thread runs the call); (3) `adapt`-style policy on which
+lists are worth deferring (a list with three calls is a loss); (4) the workers' priority
+relative to the title's recorders, which needs the pipeline module's worker-priority
+helpers made visible rather than copied.
+
+### The original V-14 note
 - **Them:** `list/thin.rs` (1677) + `thin/adapt.rs`: a title list call only appends its
   arguments (and copies of what they point at) to a word stream; our threads replay it onto a
   back list the title never sees, starting while the title records (every `CHUNK` words),
@@ -370,7 +405,17 @@ only after the profile.)
   `LARP_TEX_BLOCK_MB` is a knob, not a win.
 - **Cache:** NONE. **Risk:** med. **Effort:** S–M.
 
-### V-21 · Async compute, actually overlapped — **live again**
+### V-21 · ~~Async compute~~ — **already ours; one log line left**
+`queues.rs` says it outright: the title's one graphics and four compute queues run on
+two host queues, graphics on `GRAPHICS` and its compute queues on `COMPUTE`, with the
+cross-queue fences, the `sends_signal`/compute-flight ordering, the "non-RT compute still
+overlaps freely" rule and per-queue ms in the frame line. The capability their changelog
+advertises is not a gap. What remains is one question to answer from a log, not a port:
+whether the title's `async_compute_enabled` (`settings.rs:594`, `subrender.rs:185`) is
+actually set in a run, since a title that never marks work async will not fill that queue
+no matter how many host queues exist.
+
+### The original V-21 note
 We do create a second queue (`host.rs:3202`, `:3243 queues: [queue, compute]`, the
 cross-queue fences at `:5305`/`:5868`/`:9448`/`:9502`, the overlap rule at `:5900`, per-queue
 timings at `:2246-2257`) — and I have **no evidence that our GPU time is balanced across
