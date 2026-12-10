@@ -29,6 +29,27 @@ pub(crate) fn fast_heap_tables() -> bool {
     env_bool(&ON, "LARP_FAST_HEAP_TABLES", "fast heap table cache")
 }
 
+/// The fed graphics heap written straight into the card's own memory, where
+/// that buffer already sits in a heap the CPU maps (`GetHeapProperties` says
+/// `GPU_UPLOAD`; `crate::heapfeed::map_in_place` asks and, where it does not,
+/// keeps the copy queue). The heap's `CopyBufferRegion` records go from one per
+/// announced range to none. From Vespera (GPL-3.0-or-later), which measured 7,678
+/// of those copies a frame at the median on their card.
+#[inline]
+pub(crate) fn opt_fed_in_place() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_FED_IN_PLACE", "fed heap written in place, no copies")
+}
+
+/// The bytes of an announcement taken into the card's buffer with the feed's lock
+/// let go, so other announcements go on meanwhile: the bus, not the lock, sets
+/// the pace (Vespera's Test #11: 24-27 MB a frame held the lock 3.3-3.7 ms).
+/// What the lock gave is preserved by hand, over `crate::heapfeed::Flying`.
+#[inline]
+pub(crate) fn opt_fed_unlocked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_FED_UNLOCKED", "fed heap written with the feed lock let go")
+}
 #[inline]
 pub(crate) fn opt_copy_batch() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

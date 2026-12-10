@@ -19,6 +19,27 @@
 //! The feed knows nothing of the title's structures: the hooks turn the
 //! title's calls into byte ranges.
 //!
+//! Where the host has GPU upload heaps (the card's memory over the large
+//! BAR), the card buffer is placed in one and mapped ([`InPlace`]): an
+//! announcement's bytes are taken from title memory straight into the card
+//! buffer where they go, under the feed's lock, and no copy is queued, so
+//! the copy queue records nothing for the heap (Test #10: 7,600 copies a
+//! frame at the median, 16,300 at most, 5.5-11.2 ms of the preparing spent
+//! recording them). The same bytes are written, the card's own ranges
+//! refused the same way; they reach the card when the announcement is made
+//! rather than at the next submission's copies, which is when the title
+//! states them final. The card buffer is the same buffer in the card's
+//! memory, so shaders read and write it as before and nothing is added to
+//! the card's memory. `LARP_FED_IN_PLACE=0` keeps the copy queue's path.
+//!
+//! The bytes go over the bus at its pace (Test #11 driving: 24-27 MB a
+//! frame, 3.3-3.7 ms of the lock held), so they are written with the lock
+//! let go ([`write_unlocked`]): under it a range is only cut and noted in
+//! flight ([`Flying`]), and announcements of other bytes go on meanwhile.
+//! What the lock gave is kept: an announcement of bytes in flight waits for
+//! that flight, and a flip's new card's own ranges wait for the writes cut
+//! before them that meet them. `LARP_FED_UNLOCKED=0` writes under the lock.
+//!
 //! The feed's lock protects what the feed holds; upload memory is made with
 //! no lock held, since every submission takes the lock, and the range it
 //! was made for is worked out again under the lock before it is cut
@@ -52,7 +73,7 @@
 //! list was sent beside, or never within [`FOLLOW_FLIPS`] flips.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -197,6 +218,157 @@ pub(crate) struct Queued {
     pieces: u32,
 }
 
+/// The card buffer mapped for the CPU, where it is placed in a GPU upload
+/// heap (write-combined over the large BAR: written, never read): the
+/// feed writes each announced range into it where it goes, under its lock,
+/// and queues no copy ([`Feed::queue`]). `len` bytes from `data`.
+#[derive(Clone, Copy)]
+struct InPlace {
+    data: *mut u8,
+    len: usize,
+}
+
+// SAFETY: the mapping lives as long as the card buffer, which the feed
+// holds for the run (`FED`); it is written only under the feed's lock.
+unsafe impl Send for InPlace {}
+
+impl InPlace {
+    /// Where `len` bytes at offset `at` of the card buffer go in the
+    /// mapping, if they lie in it.
+    fn at(&self, at: usize, len: usize) -> Option<*mut u8> {
+        let end = at.checked_add(len)?;
+        (end <= self.len).then(|| self.data.wrapping_add(at))
+    }
+}
+
+/// The fed heap's card buffer mapped, if it is placed in a GPU upload heap
+/// (`crate::shadow`, `Shadow::fed_copy`); `None` for one in the card's own
+/// heap, or a mapping refused (its bytes then go up through the copy queue).
+fn map_in_place(shadow: &Shadow) -> Option<InPlace> {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_GPU_UPLOAD, D3D12_RANGE};
+    let buffer = &shadow.buffer;
+    let mut heap = D3D12_HEAP_PROPERTIES::default();
+    // SAFETY: a plain query of a live placed buffer.
+    unsafe { buffer.GetHeapProperties(Some(&mut heap), None) }.ok()?;
+    if heap.Type != D3D12_HEAP_TYPE_GPU_UPLOAD {
+        return None;
+    }
+    // The CPU reads nothing of it.
+    let read = D3D12_RANGE { Begin: 0, End: 0 };
+    let mut data = std::ptr::null_mut();
+    // SAFETY: a live buffer in a heap the CPU maps; mapped once, for the run.
+    if let Err(e) = unsafe { buffer.Map(0, Some(&read), Some(&mut data)) } {
+        tracing::warn!(error = %e, "the fed graphics heap: its card buffer could not be mapped; its bytes go up through the copy queue");
+        return None;
+    }
+    // SAFETY: a plain query of a live buffer.
+    let len = unsafe { buffer.GetDesc() }.Width as usize;
+    (!data.is_null()).then(|| InPlace { data: data.cast(), len })
+}
+
+/// Since the last line, of the ranges written in place ([`InPlace`]), by
+/// the indices of [`in_place`].
+static IN_PLACE: [AtomicU64; in_place::COUNTS] = [const { AtomicU64::new(0) }; in_place::COUNTS];
+
+/// Since the last line, the bytes written in place by [`Event`].
+static IN_PLACE_BY: [AtomicU64; EVENTS] = [const { AtomicU64::new(0) }; EVENTS];
+
+/// The indices of [`IN_PLACE`].
+mod in_place {
+    /// Ranges written, and their bytes.
+    pub(super) const RANGES: usize = 0;
+    pub(super) const BYTES: usize = 1;
+    /// Microseconds announcements held the feed's lock.
+    pub(super) const HELD_US: usize = 2;
+    /// Microseconds announcements waited for the feed's lock.
+    pub(super) const WAIT_US: usize = 3;
+    /// Microseconds of bytes written with the lock let go ([`super::Flying`]).
+    pub(super) const UNLOCKED_US: usize = 4;
+    /// Announcements that waited for an earlier one writing some of the
+    /// same bytes with the lock let go.
+    pub(super) const BEHIND: usize = 5;
+    /// The card's own ranges told ([`super::cards_own`]) that waited for
+    /// writes cut with the ranges before.
+    pub(super) const OWN_WAITS: usize = 6;
+    pub(super) const COUNTS: usize = 7;
+}
+
+fn in_place_count(at: usize, n: u64) {
+    IN_PLACE[at].fetch_add(n, Ordering::Relaxed);
+}
+
+/// The announcements writing their bytes in place with the feed's lock let
+/// go ([`write_unlocked`]): each `[from, to)` it was cut from, under its
+/// ticket, with the generation of the card's own ranges it was cut with.
+///
+/// What the lock gave, kept: two announcements of a byte write it in the
+/// order they read it from title memory (one that meets a range in flight
+/// waits for it, [`Flying::meets`]); and no write cut with the card's own
+/// ranges as they were lands in a range the card owns from a later flip on
+/// (a new set of them waits for such writes, [`Flying::older_meet`]).
+struct Flying {
+    next: u64,
+    /// The generation of the card's own ranges: one more at each
+    /// [`cards_own`].
+    own_gen: u64,
+    /// (ticket, own generation, from, to).
+    ranges: Vec<(u64, u64, usize, usize)>,
+}
+
+impl Flying {
+    const fn new() -> Flying {
+        Flying { next: 0, own_gen: 0, ranges: Vec::new() }
+    }
+
+    /// Whether a write in flight shares a byte with `[from, to)`.
+    fn meets(&self, from: usize, to: usize) -> bool {
+        self.ranges.iter().any(|&(_, _, a, b)| a < to && from < b)
+    }
+
+    /// `[from, to)` is written from now on, cut with the card's own ranges
+    /// of now: its ticket.
+    fn add(&mut self, from: usize, to: usize) -> u64 {
+        let ticket = self.next;
+        self.next += 1;
+        self.ranges.push((ticket, self.own_gen, from, to));
+        ticket
+    }
+
+    fn remove(&mut self, ticket: u64) {
+        if let Some(i) = self.ranges.iter().position(|r| r.0 == ticket) {
+            self.ranges.swap_remove(i);
+        }
+    }
+
+    /// Whether a write cut before generation `generation` of the card's own
+    /// ranges shares a byte with one of `own`.
+    fn older_meet(&self, generation: u64, own: &[(usize, usize)]) -> bool {
+        self.ranges
+            .iter()
+            .any(|&(_, g, a, b)| g < generation && own.iter().any(|&(x, y)| a < y && x < b))
+    }
+}
+
+/// Signalled, under the feed's lock, when a write in flight is done
+/// ([`Flying`]).
+static FLYING_DONE: Condvar = Condvar::new();
+
+/// Whether the bytes written in place are written with the feed's lock let
+/// go ([`write_unlocked`]; `LARP_FED_UNLOCKED`, on unless `0`).
+fn unlocked_wanted() -> bool {
+    crate::perf_flags::opt_fed_unlocked()
+}
+
+/// Whether the card buffer is written in place ([`fill`]).
+static IN_PLACE_ON: AtomicBool = AtomicBool::new(false);
+
+/// Whether the fed heap's card buffer is to be placed in a GPU upload heap
+/// and written in place, where the host has one (`LARP_FED_IN_PLACE`, on
+/// unless `0`).
+pub(crate) fn in_place_wanted() -> bool {
+    crate::perf_flags::opt_fed_in_place()
+}
+
 /// The card buffer and what it is of.
 struct Heap {
     /// Title memory `[start, end)`: the heap's title buffer.
@@ -217,6 +389,11 @@ struct Heap {
 /// lock again and goes on from that range ([`written`], [`fill`]).
 struct Feed {
     heap: Option<Heap>,
+    /// The card buffer mapped, where it is written in place: then nothing
+    /// is queued or staged.
+    in_place: Option<InPlace>,
+    /// Of those, the writes in flight with the lock let go.
+    flying: Flying,
     queued: Vec<Queued>,
     staging: Staging,
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
@@ -235,22 +412,27 @@ struct Feed {
     follow: Follow,
 }
 
-static FEED: Mutex<Feed> = Mutex::new(Feed {
-    heap: None,
-    queued: Vec::new(),
-    staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
-    cards_own: Vec::new(),
-    #[cfg(feature = "diagnostics")]
-    regions: Vec::new(),
-    #[cfg(feature = "diagnostics")]
-    model: None,
-    #[cfg(feature = "diagnostics")]
-    follow: Follow::new(),
-});
+impl Feed {
+    const fn new() -> Feed {
+        Feed {
+            heap: None,
+            in_place: None,
+            flying: Flying::new(),
+            queued: Vec::new(),
+            staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
+            cards_own: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            regions: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            model: None,
+            #[cfg(feature = "diagnostics")]
+            follow: Follow::new(),
+        }
+    }
+}
 
-/// Report windows counted, for the info summary in [`line`]: a plain build cannot
-/// log the debug line every window.
-static WINDOW: AtomicU64 = AtomicU64::new(0);
+static FEED: Mutex<Feed> = Mutex::new(Feed::new());
+
 /// The transient pool's title range `[from, to)` ([`transient_pool`]).
 static TRANSIENT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
@@ -388,25 +570,97 @@ impl Feed {
     /// first; what of it is not used stays there for the caller to drop
     /// with the lock let go. `Err`: the range needs upload memory not yet
     /// made, and nothing was taken or queued.
+    ///
+    /// Written in place ([`InPlace`]): the bytes go straight into the card
+    /// buffer at their offset, nothing is cut or queued, and it never wants
+    /// upload memory.
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+        if let Some(card) = self.in_place {
+            let Some(dst) = card.at(from - start, to - from) else {
+                outside_the_mapping(from - start, to - from, card.len);
+                return Ok(());
+            };
+            self.take_into(start, from, to, dst);
+            in_place_count(in_place::RANGES, 1);
+            in_place_count(in_place::BYTES, (to - from) as u64);
+            return Ok(());
+        }
         let len = (to - from) as u64;
         let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
-        // With the check: taken into the model, and from there into the
-        // upload memory (write-combined: not read back).
+        self.take_into(start, from, to, data);
+        self.push_queued(buffer, offset, arena, (from - start) as u64, len);
+        Ok(())
+    }
+
+    /// Title bytes `[from, to)` of the heap into `dst` (upload memory, or
+    /// the card buffer mapped: write-combined, not read back). With the
+    /// check: taken into the model, and from there into `dst`.
+    fn take_into(&mut self, start: usize, from: usize, to: usize, dst: *mut u8) {
         #[cfg(feature = "diagnostics")]
         if let Some(model) = &mut self.model {
             let beside = &mut model[from - start..to - start];
             take(from, beside.as_mut_ptr(), to - from);
-            // SAFETY: `data` is mapped upload memory of `to - from` bytes,
-            // apart from the model.
-            unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
-            self.push_queued(buffer, offset, arena, (from - start) as u64, len);
-            return Ok(());
+            // SAFETY: `dst` is mapped memory of `to - from` bytes, apart
+            // from the model.
+            unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), dst, to - from) };
+            return;
         }
-        take(from, data, to - from);
-        self.push_queued(buffer, offset, arena, (from - start) as u64, len);
-        Ok(())
+        let _ = start;
+        take(from, dst, to - from);
     }
+
+    /// An announcement `event`'s bytes `[from, to)` of the heap (cut to it,
+    /// `from < to`) but the card's own ranges ([`cards_own`]), each piece
+    /// taken and its copy queued or written in place ([`Feed::queue`]):
+    /// the bytes kept, and where a piece wants upload memory not yet made,
+    /// what is wanted and where that piece begins (the pieces before it are
+    /// done, it and those after it are not).
+    fn announce(
+        &mut self,
+        start: usize,
+        from: usize,
+        to: usize,
+        event: Event,
+        made: &mut Option<Made>,
+    ) -> (usize, Option<(Want, usize)>) {
+        let pieces = outside(from, to, &self.cards_own);
+        let mut kept = 0;
+        for (a, b) in pieces {
+            match self.queue(start, a, b, made) {
+                Ok(()) => {
+                    kept += b - a;
+                    count(2 * event as usize, 1);
+                    count(2 * event as usize + 1, (b - a) as u64);
+                    if self.in_place.is_some() {
+                        IN_PLACE_BY[event as usize].fetch_add((b - a) as u64, Ordering::Relaxed);
+                    }
+                    // With the check: the differing runs this covers are stated.
+                    #[cfg(feature = "diagnostics")]
+                    if let Feed { follow, model: Some(model), .. } = self {
+                        follow.stated(a, b, event, model, start);
+                    }
+                }
+                Err(want) => return (kept, Some((want, a))),
+            }
+        }
+        (kept, None)
+    }
+}
+
+/// A range of the heap past the card buffer's mapping was not written (said
+/// once; the mapping covers the heap's whole title buffer, so never).
+fn outside_the_mapping(at: usize, len: usize, mapped: usize) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::warn!("the fed graphics heap: {len} bytes at {at:#x} lie past its mapping of {mapped:#x} bytes, not written (said once)")
+    });
+}
+
+/// After ranges are written in place: the CPU's write-combined stores into
+/// the card buffer leave this core before the feed's lock is let go, so a
+/// submission that follows has them in the card's memory.
+fn in_place_written() {
+    std::sync::atomic::fence(Ordering::SeqCst);
 }
 
 /// No upload memory could be made for a range of the heap: it did not go
@@ -428,6 +682,8 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
     let (start, len) = shadow.span();
     let (start, end) = (start as usize, (start + len) as usize);
     let mut made: Option<Made> = None;
+    // Mapped with no lock held (a host call).
+    let in_place = map_in_place(shadow);
     loop {
         let mut feed = feed();
         if feed.heap.is_some() {
@@ -439,7 +695,13 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         if check_on() {
             feed.model = Some(vec![0; end - start]);
         }
-        if let Err(want) = feed.queue(start, start, end, &mut made) {
+        feed.in_place = in_place;
+        let queued = feed.queue(start, start, end, &mut made);
+        if in_place.is_some() {
+            in_place_written();
+        }
+        if let Err(want) = queued {
+            feed.in_place = None;
             #[cfg(feature = "diagnostics")]
             {
                 feed.model = None;
@@ -465,30 +727,21 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
             );
         }
         feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
-        // What the copies queued below cost, and whether they could be skipped
-        // altogether: a buffer in the card's memory that the CPU writes is the
-        // whole of an in-place feed (Vespera's `LARP_FED_IN_PLACE`, which takes
-        // the heap's copies from thousands a frame to none). Said once, here, so
-        // a report says whether that is even open on this card before anyone
-        // measures what it would win.
-        if let Some(host) = crate::host::host() {
-            let (start_mib, ways) = ((end - start) as u64 >> 20, host.maps_card_memory());
-            tracing::info!(
-                mib = start_mib,
-                cpu_mapped_card_memory = ways,
-                "fed graphics heap: an in-place feed (no copies a frame) {}",
-                if ways { "is open on this card" } else { "is not open here: no card memory the CPU maps" }
-            );
-        }
         // (Before the range: a caller that finds the range finds the copy.)
         let _ = FED.set(shadow.clone());
         RANGE[0].store(start as u64, Ordering::Release);
         RANGE[1].store(end as u64, Ordering::Release);
+        IN_PLACE_ON.store(in_place.is_some(), Ordering::Release);
         drop(feed);
         drop(made);
+        let how = if in_place.is_some() {
+            "written in place at the title's announcements (a GPU upload heap: no copies)"
+        } else {
+            "fed from title memory at the title's announcements through the copy queue"
+        };
         tracing::info!(
-            "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
-             title's announcements through the copy queue; nothing compared, nothing fetched back, no guards"
+            "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, {how}; nothing compared, \
+             nothing fetched back, no guards"
         );
         return true;
     }
@@ -659,6 +912,17 @@ pub fn written(address: usize, len: usize, event: Event) {
     if stop != 0 && (address >= stop || end <= start) {
         return;
     }
+    // Written in place with the lock let go, where the feed writes so.
+    if stop != 0 && IN_PLACE_ON.load(Ordering::Acquire) && unlocked_wanted() {
+        let (from, to) = (address.max(start), end.min(stop));
+        if let Some(kept) = write_unlocked(&FEED, &FLYING_DONE, start, from, to, event) {
+            if kept < to - from {
+                count(REFUSED, 1);
+                count(REFUSED + 1, (to - from - kept) as u64);
+            }
+            return;
+        }
+    }
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
     let mut at = address;
@@ -666,8 +930,10 @@ pub fn written(address: usize, len: usize, event: Event) {
     // Whether this announcement is counted among those refused in part.
     let mut refused = false;
     loop {
+        let waiting = std::time::Instant::now();
         let mut feed = feed();
         let held = std::time::Instant::now();
+        let waited_us = held.saturating_duration_since(waiting).as_micros() as u64;
         let Some(heap) = &feed.heap else {
             drop(feed);
             drop(made);
@@ -679,26 +945,8 @@ pub fn written(address: usize, len: usize, event: Event) {
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
         if from < to {
-            let pieces = outside(from, to, &feed.cards_own);
-            let mut kept = 0;
-            for (a, b) in pieces {
-                match feed.queue(start, a, b, &mut made) {
-                    Ok(()) => {
-                        kept += b - a;
-                        count(2 * event as usize, 1);
-                        count(2 * event as usize + 1, (b - a) as u64);
-                        // With the check: the differing runs this covers are stated.
-                        #[cfg(feature = "diagnostics")]
-                        if let Feed { follow, model: Some(model), .. } = &mut *feed {
-                            follow.stated(a, b, event, model, start);
-                        }
-                    }
-                    Err(want) => {
-                        wanted = Some((want, a));
-                        break;
-                    }
-                }
-            }
+            let kept;
+            (kept, wanted) = feed.announce(start, from, to, event, &mut made);
             // The card's own bytes passed over in this section.
             let passed = wanted.as_ref().map_or(to, |w| w.1) - from;
             if kept < passed {
@@ -709,8 +957,17 @@ pub fn written(address: usize, len: usize, event: Event) {
                 count(REFUSED + 1, (passed - kept) as u64);
             }
         }
+        let in_place = feed.in_place.is_some();
+        if in_place {
+            in_place_written();
+        }
         drop(feed);
-        count(HELD_US, held.elapsed().as_micros() as u64);
+        let held_us = held.elapsed().as_micros() as u64;
+        count(HELD_US, held_us);
+        if in_place {
+            in_place_count(in_place::HELD_US, held_us);
+            in_place_count(in_place::WAIT_US, waited_us);
+        }
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
         let Some((want, a)) = wanted else { return };
@@ -723,6 +980,55 @@ pub fn written(address: usize, len: usize, event: Event) {
         }
         at = a;
     }
+}
+
+/// [`written`]'s bytes `[from, to)` of the heap whose title range begins
+/// at `start` (cut to it, `from < to`), written in place with `lock` (the
+/// feed's) let go. Under it, after any write in flight of some of the same
+/// bytes is done, the range is cut by the card's own ranges and noted in
+/// flight ([`Flying`]); with no lock held the pieces are taken from title
+/// memory into the card buffer and fenced; then, under it again, the range
+/// leaves the flights and `done` is signalled. The bytes kept (the rest
+/// are the card's own); `None`, with nothing done, where the feed does not
+/// write in place or keeps the check's model (the locked path then).
+fn write_unlocked(lock: &Mutex<Feed>, done: &Condvar, start: usize, from: usize, to: usize, event: Event) -> Option<usize> {
+    let waiting = std::time::Instant::now();
+    let mut feed = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let card = feed.in_place?;
+    #[cfg(feature = "diagnostics")]
+    if feed.model.is_some() {
+        return None;
+    }
+    if feed.flying.meets(from, to) {
+        in_place_count(in_place::BEHIND, 1);
+        feed = done.wait_while(feed, |f| f.flying.meets(from, to)).unwrap_or_else(|e| e.into_inner());
+    }
+    let held = std::time::Instant::now();
+    in_place_count(in_place::WAIT_US, held.saturating_duration_since(waiting).as_micros() as u64);
+    let pieces = outside(from, to, &feed.cards_own);
+    let ticket = feed.flying.add(from, to);
+    drop(feed);
+    let writing = std::time::Instant::now();
+    in_place_count(in_place::HELD_US, writing.saturating_duration_since(held).as_micros() as u64);
+    let mut kept = 0;
+    for (a, b) in pieces {
+        let Some(dst) = card.at(a - start, b - a) else {
+            outside_the_mapping(a - start, b - a, card.len);
+            continue;
+        };
+        take(a, dst, b - a);
+        kept += b - a;
+        count(2 * event as usize, 1);
+        count(2 * event as usize + 1, (b - a) as u64);
+        in_place_count(in_place::RANGES, 1);
+        in_place_count(in_place::BYTES, (b - a) as u64);
+        IN_PLACE_BY[event as usize].fetch_add((b - a) as u64, Ordering::Relaxed);
+    }
+    in_place_written();
+    in_place_count(in_place::UNLOCKED_US, writing.elapsed().as_micros() as u64);
+    lock.lock().unwrap_or_else(|e| e.into_inner()).flying.remove(ticket);
+    done.notify_all();
+    Some(kept)
 }
 
 /// The layer itself wrote title memory `[at, at + len)` on the CPU (a value
@@ -751,7 +1057,25 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             _ => joined.push((a, b)),
         }
     }
-    feed().cards_own = joined;
+    set_cards_own(&FEED, &FLYING_DONE, joined);
+}
+
+/// The card's own ranges of `lock`'s feed are now `joined` (sorted and
+/// apart): announcements cut from here on are cut by them; then, before
+/// the flip that tells them goes on, the writes in flight cut with the
+/// ranges before that meet them are waited for (`done`), so none lands in a
+/// range the card writes from this flip on ([`Flying`]).
+fn set_cards_own(lock: &Mutex<Feed>, done: &Condvar, joined: Vec<(usize, usize)>) {
+    let mut feed = lock.lock().unwrap_or_else(|e| e.into_inner());
+    feed.cards_own = joined;
+    feed.flying.own_gen += 1;
+    let generation = feed.flying.own_gen;
+    if feed.flying.older_meet(generation, &feed.cards_own) {
+        in_place_count(in_place::OWN_WAITS, 1);
+        let _feed = done
+            .wait_while(feed, |f| f.flying.older_meet(generation, &f.cards_own))
+            .unwrap_or_else(|e| e.into_inner());
+    }
 }
 
 /// The heap's named parts are now `named` (the title's frame heaps' buffers
@@ -1661,35 +1985,14 @@ pub(crate) fn line(frames: f64) {
         Event::Layer,
     ]
     .map(e);
-    // Of `c`, not of the counters: `line` has already taken them.
-    let all: u64 = c[..2 * EVENTS].iter().sum();
-    // A plain build cannot show the line below: the cap in `larp_core::logging` is
-    // INFO unless the build has the diagnostics feature, and that cap sits in front
-    // of the filter, so `LARP_LOG` cannot lift it. What an in-place feed of the heap
-    // would take away is therefore said at info too, every sixth report: the copies
-    // queued and their megabytes, the ranges refused in the card's own memory, and
-    // how long announcements held the feed's lock. The same build's LARP_CARD_TIMES
-    // lines already do this for the card's time.
-    if all != 0 && WINDOW.fetch_add(1, Ordering::Relaxed).is_multiple_of(6) {
-        tracing::info!(
-            copies = n(all),
-            mib = mb(all) * 1e6 / 1048576.0,
-            refused = n(c[REFUSED]),
-            held_us = c[HELD_US] as f64 / frames,
-            "fed graphics heap per frame: {:.1} copies queued; an in-place feed would queue none",
-            n(all)
-        );
-    }
     tracing::debug!(
-        "the fed graphics heap per frame: {:.1} copies queued in all ({:.2} MB); by cause, cache write-backs {:.1} ({:.2}), the frame heaps' flip \
+        "the fed graphics heap per frame: copies queued (MB) at cache write-backs {:.1} ({:.2}), the frame heaps' flip \
          {:.1} ({:.2}), transient releases {:.1} ({:.2}), transient kicks {:.1} ({:.2}), retired transient pages still held at an \
          enqueue {:.1} ({:.2}), the material constants {:.1} \
          ({:.2}), the record pool {:.1} ({:.2}), views' instance lists {:.1} ({:.2}), writes of ours {:.1} ({:.2}); ranges refused in the card's own \
          memory {:.2} ({:.3} MB), dropped before \
          the card buffer was made {:.2} ({:.3} MB); the feed's lock held by announcements {:.0} microseconds; reads of \
          title memory that faulted {:.2}",
-        n(all),
-        mb(all),
         w.0,
         w.1,
         f.0,
@@ -1784,6 +2087,58 @@ fn lie_line(frames: f64) {
         c[9],
         c[0] + c[9],
     );
+}
+
+/// For the frame line, when the card buffer is written in place
+/// ([`InPlace`]): per frame, the ranges written and their megabytes, by
+/// announcement; the milliseconds announcements held the feed's lock and
+/// waited for it, and wrote bytes with it let go ([`write_unlocked`]); the
+/// announcements that waited behind an earlier one of the same bytes, and
+/// the card's own ranges that waited for writes cut before them.
+pub(crate) fn in_place_line(frames: f64) {
+    let c = IN_PLACE.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let by = IN_PLACE_BY.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    if IN_PLACE_ON.load(Ordering::Relaxed) {
+        tracing::info!("{}", in_place_words(c, by, frames));
+    }
+}
+
+/// An announcement in a word or two, for the in-place line.
+fn event_short(i: usize) -> &'static str {
+    [
+        "write-backs",
+        "flip",
+        "transient releases",
+        "transient kicks",
+        "retired transient pages",
+        "material constants",
+        "record pool",
+        "instance lists",
+        "writes of ours",
+    ][i]
+}
+
+fn in_place_words(c: [u64; in_place::COUNTS], by: [u64; EVENTS], frames: f64) -> String {
+    use in_place::*;
+    let per = |n: u64| if frames > 0.0 { n as f64 / frames } else { 0.0 };
+    let ms = |n: u64| per(n) / 1e3;
+    let mut parts: Vec<(usize, u64)> = by.iter().copied().enumerate().filter(|&(_, b)| b != 0).collect();
+    parts.sort_by_key(|&(_, b)| std::cmp::Reverse(b));
+    let parts: Vec<String> = parts.iter().map(|&(i, b)| format!("{} {:.2}", event_short(i), per(b) / 1e6)).collect();
+    format!(
+        "  the fed graphics heap written in place (a GPU upload heap, no copies), per frame: {:.0} ranges, {:.2} MB \
+         (MB by announcement: {}); the feed's lock held by announcements {:.2} ms and waited for {:.2} ms, bytes \
+         written with it let go {:.2} ms; {:.1} announcements waited behind one of the same bytes, {:.1} flips' \
+         own ranges behind writes cut before them",
+        per(c[RANGES]),
+        per(c[BYTES]) / 1e6,
+        if parts.is_empty() { "none".to_owned() } else { parts.join(", ") },
+        ms(c[HELD_US]),
+        ms(c[WAIT_US]),
+        ms(c[UNLOCKED_US]),
+        per(c[BEHIND]),
+        per(c[OWN_WAITS]),
+    )
 }
 
 /// Whether copies wait for a submission ([`send`]).
@@ -2201,5 +2556,221 @@ mod tests {
             "heapfeed outside() ({ANNOUNCE} announcements, 4 cards_own ranges): old={old_outside_ms:.2} ms -> new={new_outside_ms:.2} ms ({:.2}x)",
             old_outside_ms / new_outside_ms
         );
+    }
+
+    /// What the card holds before the feed writes: bytes the card wrote
+    /// (a shader's), which only an announcement outside the card's own
+    /// ranges may replace.
+    const CARDS: u8 = 0xEE;
+
+    /// Title memory of `len` bytes of a known pattern, and a card buffer of
+    /// the same size full of [`CARDS`], with a feed that writes it in place.
+    fn in_place_feed(len: usize) -> (Vec<u8>, Vec<u8>, Feed) {
+        let title: Vec<u8> = (0..len).map(|i| (i * 7 + 3) as u8).collect();
+        let mut card = vec![CARDS; len];
+        let mut feed = Feed::new();
+        feed.in_place = Some(InPlace { data: card.as_mut_ptr(), len: card.len() });
+        (title, card, feed)
+    }
+
+    #[test]
+    fn in_place_writes_each_range_where_it_goes_and_queues_nothing() {
+        let (title, card, mut feed) = in_place_feed(4096);
+        let start = title.as_ptr() as usize;
+        let mut made = None;
+        // Odd sizes and offsets, one byte, the first and the last bytes.
+        let ranges = [(0, 1), (3, 19), (100, 357), (1024, 3000), (4095, 4096)];
+        for (a, b) in ranges {
+            assert!(feed.queue(start, start + a, start + b, &mut made).is_ok());
+        }
+        assert!(feed.queued.is_empty(), "nothing goes to the copy queue");
+        assert!(made.is_none());
+        for (i, (&is, &was)) in card.iter().zip(&title).enumerate() {
+            let written = ranges.iter().any(|&(a, b)| (a..b).contains(&i));
+            assert_eq!(is, if written { was } else { CARDS }, "byte {i}");
+        }
+    }
+
+    #[test]
+    fn in_place_never_writes_the_card_s_own_ranges() {
+        let (title, card, mut feed) = in_place_feed(8192);
+        let start = title.as_ptr() as usize;
+        let own = [(512, 1024), (2048, 2050), (6000, 8192)];
+        feed.cards_own = own.iter().map(|&(a, b)| (start + a, start + b)).collect();
+        let mut made = None;
+        let (kept, wanted) = feed.announce(start, start + 256, start + 7000, Event::WriteBack, &mut made);
+        assert!(wanted.is_none(), "written in place, it never wants upload memory");
+        assert_eq!(kept, (7000 - 256) - (1024 - 512) - (2050 - 2048) - (7000 - 6000));
+        assert!(feed.queued.is_empty());
+        for (i, (&is, &was)) in card.iter().zip(&title).enumerate() {
+            let announced = (256..7000).contains(&i);
+            let cards = own.iter().any(|&(a, b)| (a..b).contains(&i));
+            let expected = if announced && !cards { was } else { CARDS };
+            assert_eq!(is, expected, "byte {i}: the card's own bytes stay the card's");
+        }
+    }
+
+    #[test]
+    fn a_range_past_the_mapping_is_not_written() {
+        let card = InPlace { data: std::ptr::null_mut::<u8>().wrapping_add(0x1000), len: 64 };
+        assert_eq!(card.at(0, 0), Some(card.data));
+        assert_eq!(card.at(64, 0), Some(card.data.wrapping_add(64)));
+        assert_eq!(card.at(63, 1), Some(card.data.wrapping_add(63)));
+        assert_eq!(card.at(0, 64), Some(card.data));
+        assert_eq!(card.at(64, 1), None);
+        assert_eq!(card.at(1, 64), None);
+        assert_eq!(card.at(usize::MAX, 2), None);
+        // Through the feed: nothing written, nothing queued.
+        let (title, card, mut feed) = in_place_feed(64);
+        feed.in_place = Some(InPlace { data: feed.in_place.unwrap().data, len: 32 });
+        let start = title.as_ptr() as usize;
+        assert!(feed.queue(start, start + 16, start + 48, &mut None).is_ok());
+        assert!(feed.queued.is_empty());
+        assert!(card.iter().all(|&b| b == CARDS));
+    }
+
+    #[test]
+    fn without_in_place_a_range_wants_upload_memory_and_nothing_is_taken() {
+        let title = vec![1u8; 256];
+        let start = title.as_ptr() as usize;
+        let mut feed = Feed::new();
+        let mut made = None;
+        // No arena yet: the first piece wants one, and says where it begins.
+        let (kept, wanted) = feed.announce(start, start + 16, start + 128, Event::Material, &mut made);
+        assert_eq!(kept, 0);
+        assert_eq!(wanted.map(|w| w.1), Some(start + 16));
+        assert!(feed.queued.is_empty());
+    }
+
+    #[test]
+    fn the_in_place_line_is_per_frame_with_its_announcements() {
+        let mut c = [0u64; in_place::COUNTS];
+        c[in_place::RANGES] = 76_000;
+        c[in_place::BYTES] = 52_000_000;
+        c[in_place::HELD_US] = 3_500;
+        c[in_place::WAIT_US] = 1_200;
+        c[in_place::UNLOCKED_US] = 30_000;
+        c[in_place::BEHIND] = 7;
+        c[in_place::OWN_WAITS] = 2;
+        let mut by = [0u64; EVENTS];
+        by[Event::Flip as usize] = 12_000_000;
+        by[Event::TransientKick as usize] = 40_000_000;
+        let line = in_place_words(c, by, 10.0);
+        assert!(line.contains("per frame: 7600 ranges, 5.20 MB (MB by announcement: transient kicks 4.00, flip 1.20)"), "{line}");
+        assert!(line.contains("lock held by announcements 0.35 ms and waited for 0.12 ms"), "{line}");
+        assert!(line.contains("let go 3.00 ms; 0.7 announcements waited"), "{line}");
+        assert!(line.contains("0.2 flips' own ranges"), "{line}");
+        let none = in_place_words([5; in_place::COUNTS], [5; EVENTS], 0.0);
+        assert!(none.contains("0 ranges, 0.00 MB") && none.contains("0.00 ms"), "{none}");
+        let quiet = in_place_words([0; in_place::COUNTS], [0; EVENTS], 10.0);
+        assert!(quiet.contains("(MB by announcement: none)"), "{quiet}");
+    }
+
+    #[test]
+    fn the_short_event_names_follow_the_events() {
+        assert_eq!(event_short(Event::WriteBack as usize), "write-backs");
+        assert_eq!(event_short(Event::TransientKick as usize), "transient kicks");
+        assert_eq!(event_short(Event::Layer as usize), "writes of ours");
+        assert_eq!(Event::Layer as usize, EVENTS - 1);
+    }
+
+    #[test]
+    fn flights_meet_only_where_they_share_a_byte() {
+        let mut f = Flying::new();
+        let t = f.add(100, 200);
+        assert!(f.meets(150, 160) && f.meets(0, 101) && f.meets(199, 300));
+        assert!(!f.meets(0, 100) && !f.meets(200, 300));
+        f.own_gen += 1;
+        let u = f.add(300, 400);
+        // Only the write cut before generation 1 counts against its ranges.
+        assert!(f.older_meet(1, &[(150, 160)]));
+        assert!(!f.older_meet(1, &[(350, 360)]));
+        assert!(!f.older_meet(0, &[(150, 160)]));
+        f.remove(t);
+        assert!(!f.meets(100, 200));
+        f.remove(u);
+        f.remove(u);
+        assert!(f.ranges.is_empty());
+    }
+
+    /// A feed writing in place into `card`, behind a lock of its own.
+    fn locked_in_place(card: &mut [u8]) -> Mutex<Feed> {
+        let mut feed = Feed::new();
+        feed.in_place = Some(InPlace { data: card.as_mut_ptr(), len: card.len() });
+        Mutex::new(feed)
+    }
+
+    #[test]
+    fn unlocked_writes_land_where_they_go_but_the_card_s_own_and_leave_no_flight() {
+        let title: Vec<u8> = (0..8192usize).map(|i| (i * 13 + 1) as u8).collect();
+        let mut card = vec![CARDS; 8192];
+        let start = title.as_ptr() as usize;
+        let lock = locked_in_place(&mut card);
+        let done = Condvar::new();
+        lock.lock().unwrap().cards_own = vec![(start + 1000, start + 2000)];
+        let kept = write_unlocked(&lock, &done, start, start + 500, start + 3001, Event::TransientKick);
+        assert_eq!(kept, Some(3001 - 500 - 1000));
+        let feed = lock.into_inner().unwrap();
+        assert!(feed.flying.ranges.is_empty() && feed.queued.is_empty());
+        for (i, (&is, &was)) in card.iter().zip(&title).enumerate() {
+            let expected = if (500..3001).contains(&i) && !(1000..2000).contains(&i) { was } else { CARDS };
+            assert_eq!(is, expected, "byte {i}");
+        }
+    }
+
+    #[test]
+    fn without_in_place_the_unlocked_path_leaves_it_to_the_lock() {
+        let title = [7u8; 64];
+        let start = title.as_ptr() as usize;
+        let lock = Mutex::new(Feed::new());
+        assert_eq!(write_unlocked(&lock, &Condvar::new(), start, start, start + 64, Event::Flip), None);
+        assert!(lock.lock().unwrap().flying.ranges.is_empty());
+    }
+
+    #[test]
+    fn a_write_of_bytes_in_flight_waits_for_that_flight() {
+        let title: Vec<u8> = (0..1024usize).map(|i| (i * 5 + 9) as u8).collect();
+        let mut card = vec![CARDS; 1024];
+        let start = title.as_ptr() as usize;
+        let card_at = card.as_ptr() as usize;
+        let lock = locked_in_place(&mut card);
+        let done = Condvar::new();
+        // An earlier announcement writes [0, 100) with the lock let go.
+        let earlier = lock.lock().unwrap().flying.add(start, start + 100);
+        std::thread::scope(|s| {
+            let later = s.spawn(|| write_unlocked(&lock, &done, start, start + 50, start + 150, Event::Layer));
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert!(!later.is_finished(), "it waits for the flight of [0, 100)");
+            // SAFETY: the card's bytes; the waiting thread writes none yet.
+            let untouched = unsafe { std::slice::from_raw_parts(card_at as *const u8, 1024) };
+            assert!(untouched.iter().all(|&b| b == CARDS));
+            lock.lock().unwrap().flying.remove(earlier);
+            done.notify_all();
+            assert_eq!(later.join().unwrap(), Some(100));
+        });
+        assert_eq!(&card[50..150], &title[50..150]);
+        assert!(card[..50].iter().chain(&card[150..]).all(|&b| b == CARDS));
+    }
+
+    #[test]
+    fn new_card_s_own_ranges_wait_for_writes_cut_before_them_that_meet_them() {
+        let lock = Mutex::new(Feed::new());
+        let done = Condvar::new();
+        // A write cut with the ranges before, in flight over [100, 200).
+        let old = lock.lock().unwrap().flying.add(100, 200);
+        std::thread::scope(|s| {
+            // Ranges it does not meet: no wait.
+            set_cards_own(&lock, &done, vec![(300, 400)]);
+            let flip = s.spawn(|| set_cards_own(&lock, &done, vec![(150, 160)]));
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert!(!flip.is_finished(), "the flip waits for the write cut before it");
+            // A write cut after the new ranges does not hold the flip.
+            assert_eq!(lock.lock().unwrap().cards_own, vec![(150, 160)]);
+            let new = lock.lock().unwrap().flying.add(150, 160);
+            lock.lock().unwrap().flying.remove(old);
+            done.notify_all();
+            flip.join().unwrap();
+            lock.lock().unwrap().flying.remove(new);
+        });
     }
 }
