@@ -7221,6 +7221,21 @@ impl State {
             ));
             return false;
         }
+        // Ray Reconstruction where the title would blur what the guide already
+        // resolved: the denoiser dispatch is left out rather than run over the
+        // guide's answer. The two hash tables came over with `dlssrr.rs` and had
+        // no caller in this tree, so both switches did nothing at all. Both stay
+        // opt-in (`dlss_rr_shadow_denoiser`, `LARP_DLSS_RR_SKIP_HOLEFILL`), and his
+        // own notes say the reflection hole-fill skip was worse, not better.
+        if kind == DISPATCH
+            && crate::dlssrr::wanted()
+            && p.stages.first().is_some_and(|s| {
+                let h = s.shader.hash.as_str();
+                crate::dlssrr::skip_rt_post_blur(h) || crate::dlssrr::skip_shadow_denoiser(h)
+            })
+        {
+            return true;
+        }
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
             why("arguments outside title buffers");
