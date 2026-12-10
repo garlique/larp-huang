@@ -19,6 +19,7 @@ use std::sync::OnceLock;
 /// The harvested switches, each named once so a gate and the listing cannot drift
 /// apart on a spelling.
 pub(crate) const THIN_THREADS: &str = "LARP_THIN_THREADS";
+pub(crate) const USES_MRU: &str = "LARP_USES_MRU";
 pub(crate) const LAZY_PIPELINES: &str = "LARP_LAZY_PIPELINES";
 pub(crate) const WAIT_PIPELINES: &str = "LARP_WAIT_PIPELINES";
 pub(crate) const DEFER_LISTS: &str = "LARP_DEFER_LISTS";
@@ -60,6 +61,11 @@ pub(crate) const FEATURES: &[Feature] = &[
         name: WAIT_PIPELINES,
         default: "off",
         what: "waits for every pipeline being made even on a build whose watchdog cannot be fed",
+    },
+    Feature {
+        name: USES_MRU,
+        default: "on",
+        what: "a repeated use of the same texture by one list skips the named-use map instead of locking and hashing it",
     },
     Feature {
         name: THIN_THREADS,

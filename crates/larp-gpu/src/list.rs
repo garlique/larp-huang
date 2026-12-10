@@ -248,6 +248,9 @@ impl List {
                 state.set_depth_bounds(list, min, max)
             }
             crate::list::thin::Call::Topology { topology } => state.set_topology(list, topology),
+            crate::list::thin::Call::SetPipeline { pipeline } => {
+                state.set_pipeline(pipeline as crate::object::This)
+            }
             crate::list::thin::Call::VertexBuffers { start, count, ref views } => {
                 if views.is_empty() && count > 0 {
                     state.clear_vertex_buffers(start, count);
@@ -2175,7 +2178,13 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     let _zone = larp_tracy::zone_fine!("list: set pipeline");
+    // (Now, not at the replay: this is what starts the pipeline compiling, and a
+    // bound-but-not-yet-drawn pipeline is worth a compile started at the bound.)
     crate::pipeline::bound(pipeline);
+    if crate::list::defer(this, crate::list::thin::Call::SetPipeline { pipeline: pipeline as usize })
+    {
+        return;
+    }
     with_state(this, |_, state| state.set_pipeline(pipeline));
 }
 

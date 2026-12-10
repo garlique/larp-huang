@@ -104,6 +104,12 @@ pub(crate) enum Call {
     DepthBounds { min: f32, max: f32 },
     /// `IASetPrimitiveTopology`.
     Topology { topology: u32 },
+    /// `SetPipelineState`, as the handle the title named. The draw state has
+    /// always kept that handle and resolved it at the draw, so writing the call
+    /// down changes nothing about how long the title's pipeline object has to
+    /// live - and the `crate::pipeline::bound` note, which is what starts a
+    /// pipeline compiling, still happens at the call.
+    SetPipeline { pipeline: usize },
 }
 
 /// Whether list calls are written down at all.
@@ -430,6 +436,7 @@ mod tests {
             Call::StencilRef { reference: 7 },
             Call::DepthBounds { min: 0.25, max: 1.0 },
             Call::Topology { topology: 3 },
+            Call::SetPipeline { pipeline: 0xdead_beef },
         ];
         for call in &calls {
             assert!(stream.record(call.clone()), "recorded");
