@@ -16,6 +16,9 @@ use crate::object::{
     self, ALLOCATOR, E_INVALIDARG, HRESULT, Iid, LIST, Object, S_OK, Table, This, guid,
 };
 use crate::queue::Written;
+mod thin;
+mod thin_pool;
+
 use crate::resource::PAGEABLE_IIDS;
 
 const ALLOCATOR_IIDS: [Iid; 4] = [
@@ -136,6 +139,9 @@ struct List {
     /// (`cut` / `end_at_write`) preserve the event stack on the replacement host
     /// list and excess `EndEvent`s consume overflowed `BeginEvent`s first.
     open_events: std::sync::Mutex<OpenEvents>,
+    /// The calls written down for our threads to translate, made on the first one
+    /// (crate::list::thin); none, until a call is written down.
+    thin: std::sync::Mutex<Option<std::sync::Arc<thin::Stream>>>,
 }
 
 #[derive(Default)]
@@ -153,6 +159,10 @@ impl OpenEvents {
 
 impl Drop for List {
     fn drop(&mut self) {
+        // A list is never freed with calls still written down for it: the pool's
+        // token would name a list that has gone. Settling here is what makes the raw
+        // list pointer a token carries sound.
+        settle(std::ptr::from_mut(self).cast());
         crate::dlssfg::discard_recording(std::ptr::from_ref(self).cast());
     }
 }
@@ -165,6 +175,83 @@ struct Part {
 }
 const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
+
+thread_local! {
+    /// Set while a thread runs calls that were written down earlier: such a thread
+    /// must not settle the stream it is draining.
+    static REPLAYING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The stream this list's written-down calls go through, made on the first call.
+fn stream_of(this: This) -> Option<std::sync::Arc<thin::Stream>> {
+    let list = // SAFETY: the title passes one of our lists.
+        unsafe { &*this.cast::<List>() };
+    let mut held = list.thin.lock().unwrap_or_else(|e| e.into_inner());
+    if held.is_none() {
+        *held = Some(std::sync::Arc::new(thin::Stream::new(this.cast())));
+    }
+    Some(std::sync::Arc::clone(held.as_ref()?))
+}
+
+/// Writes `call` down for our threads to translate; `false` says the caller runs it
+/// now - which is what happens while the feature is off, while its pool is down, and
+/// when this list's stream has fallen too far behind (crate::list::thin).
+fn defer(this: This, call: thin::Call) -> bool {
+    thin::deferred() && thin::up() && stream_of(this).is_some_and(|s| s.record(call))
+}
+
+/// Runs everything written down for `this` list before its call goes on inline: the
+/// rule that keeps the host list seeing the title's order.
+fn settle(this: This) {
+    if !thin::deferred() {
+        return;
+    }
+    let held = // SAFETY: the title passes one of our lists.
+        unsafe { &*this.cast::<List>() }.thin.lock();
+    if let Ok(guard) = held {
+        if let Some(stream) = guard.as_ref() {
+            stream.settle();
+        }
+    }
+}
+
+/// Runs one written-down call against the list it was recorded on, with the replay
+/// guard set so the run does not wait on the stream it is draining.
+impl List {
+    pub(crate) fn run_thin(this: This, call: &thin::Call) {
+        let _replaying = Replaying::on();
+        let Some(list) = host_list(this) else { return };
+        // SAFETY: the title's list, still alive while a chunk of its calls is unwalked.
+        let state = unsafe { &(*this.cast::<List>()).state };
+        let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+        match *call {
+            crate::list::thin::Call::Draw { vertices, instances, first, first_instance } => {
+                state.draw(list, vertices, instances, first, first_instance)
+            }
+            crate::list::thin::Call::DrawIndexed { indices, instances, first, base, first_instance } => {
+                state.draw_indexed(list, indices, instances, first, base, first_instance)
+            }
+            crate::list::thin::Call::Dispatch { x, y, z, threads } => state.dispatch(list, x, y, z, threads),
+            crate::list::thin::Call::DispatchMesh { x } => state.dispatch_mesh(list, x),
+        }
+    }
+}
+
+/// Sets and clears [`REPLAYING`] for the length of one chunk.
+struct Replaying;
+
+impl Replaying {
+    fn on() -> Replaying {
+        REPLAYING.with(|r| r.set(true));
+        Replaying
+    }
+}
+
+impl Drop for Replaying {
+    fn drop(&mut self) {
+        REPLAYING.with(|r| r.set(false));
+    }
+}
 
 /// Runs `f` with the host list and draw state of a title list, if there
 /// is a host GPU.
@@ -216,6 +303,15 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
     if this.is_null() {
         return None;
     }
+    // Everything this list wrote down for our threads runs before anything that
+    // touches its host list: this is the one funnel every recording goes through,
+    // so no method that takes a pointer - a barrier, a viewport array, an indirect
+    // argument buffer - can overtake a call written down before it. A thread
+    // already running a written-down chunk must not wait on the stream it is
+    // draining (crate::list::thin).
+    if !REPLAYING.with(|r| r.get()) {
+        settle(this);
+    }
     // SAFETY: the title passes one of our lists.
     unsafe { (*this.cast::<List>()).host.as_ref() }
 }
@@ -227,6 +323,11 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
 pub(crate) fn host_lists_of<'a>(this: This) -> Vec<&'a crate::host::HostList> {
     if this.is_null() {
         return Vec::new();
+    }
+    if !REPLAYING.with(|r| r.get()) {
+        // (A submission takes a closed list's parts in order: none of them may be
+        // missing calls the title wrote down for the list it is taking.)
+        settle(this);
     }
     // SAFETY: the title passes one of our lists, closed: nothing records
     // into it.
@@ -478,6 +579,9 @@ fn cut_with(
     forward_pix: bool,
     make_fresh: impl FnOnce() -> Option<crate::host::HostList>,
 ) {
+    // (Nothing written down may cross a cut: the calls it holds belong to the host
+    // list as it stands, and the queue takes the parts in order.)
+    settle(this);
     waited_at(&wait);
     if this.is_null() {
         return;
@@ -589,6 +693,9 @@ fn end_at_write_with(
     forward_pix: bool,
     make_fresh: impl FnOnce() -> Option<crate::host::HostList>,
 ) {
+    // (Nothing written down may cross a wait for memory values: the calls belong to
+    // the host list that is about to be closed.)
+    settle(this);
     use crate::queues::{WRITE_ENDED, WRITE_JOINED, WRITE_NO_LIST, write};
     // SAFETY: the title passes one of our lists; a list is recorded by one
     // thread at a time and is not submitted while it records.
@@ -932,6 +1039,7 @@ fn new_list(
         worked: std::sync::atomic::AtomicBool::new(false),
         syncs: std::sync::atomic::AtomicU32::new(0),
         open_events: std::sync::Mutex::new(OpenEvents::default()),
+    thin: std::sync::Mutex::new(None),
     });
     object::hand_out(LIST, list, iid, &LIST_IIDS, out)
 }
@@ -960,6 +1068,8 @@ extern "system" fn list_type(this: This) -> u32 {
 }
 extern "system" fn close(this: This) -> HRESULT {
     let _zone = larp_tracy::zone!("list: close");
+    // Nothing the title wrote down may survive the list it was recorded on.
+    crate::list::settle(this);
     if let Some(host) = host_list(this) {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.close();
@@ -967,6 +1077,8 @@ extern "system" fn close(this: This) -> HRESULT {
     S_OK
 }
 extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
+    // (A reset list runs nothing that was written down for the old recording.)
+    settle(this);
     if allocator.is_null() {
         return E_INVALIDARG;
     }
@@ -1895,6 +2007,24 @@ pub(crate) fn note_dispatch_x(threads: u64, groups: u64) {
     DISPATCH_X_RUN[1].fetch_add(groups, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The streams' line: what the title wrote down for us, what our workers ran, how
+/// long they spent and how many of them there are. A frame that wrote nothing down
+/// says nothing, which is what a run with the feature off looks like.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn thin_line(frames: f64) {
+    let (chunks, calls, us, threads) = thin_pool::worked_since_line();
+    if calls == 0 {
+        return;
+    }
+    tracing::debug!(
+        "  deferred list calls: {:.1} translated by {threads} workers in {:.2} ms per frame \
+         ({:.1} chunks; the title's threads ran the rest themselves)",
+        calls as f64 / frames,
+        us as f64 / 1e3 / frames,
+        chunks as f64 / frames,
+    );
+}
+
 /// The report's line of `DispatchX` calls by flags.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn dispatch_x_line(frames: f64) {
@@ -2056,6 +2186,8 @@ extern "system" fn sync_wait(this: This, flags: u32, control: u32, _address: u64
 /// Reset with console flags `(allocator, pipeline, flags)`; the flags only
 /// tune the console's command memory.
 extern "system" fn reset_x(this: This, allocator: This, pipeline: This, _flags: u32) -> HRESULT {
+    // (A reset list runs nothing that was written down for the old recording.)
+    settle(this);
     reset(this, allocator, pipeline)
 }
 
@@ -2330,6 +2462,12 @@ mod state {
     ) {
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
+        if crate::list::defer(
+            this,
+            crate::list::thin::Call::Draw { vertices, instances, first, first_instance },
+        ) {
+            return;
+        }
         with_state(this, |list, s| {
             s.draw(list, vertices, instances, first, first_instance)
         });
@@ -2337,11 +2475,17 @@ mod state {
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
         let _zone = larp_tracy::zone_fine!("list: dispatch");
         super::count_dispatch();
+        if crate::list::defer(this, crate::list::thin::Call::Dispatch { x, y, z, threads: false }) {
+            return;
+        }
         with_state(this, |list, s| s.dispatch(list, x, y, z, false));
     }
     /// `DispatchX`; `threads`: x, y and z count threads.
     pub(super) fn dispatch_x(this: This, x: u32, y: u32, z: u32, threads: bool) {
         super::count_dispatch();
+        if crate::list::defer(this, crate::list::thin::Call::Dispatch { x, y, z, threads }) {
+            return;
+        }
         with_state(this, |list, s| s.dispatch(list, x, y, z, threads));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
@@ -2384,6 +2528,12 @@ mod state {
     ) {
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
+        if crate::list::defer(
+            this,
+            crate::list::thin::Call::DrawIndexed { indices, instances, first, base, first_instance },
+        ) {
+            return;
+        }
         with_state(this, |list, s| {
             s.draw_indexed(list, indices, instances, first, base, first_instance)
         });
@@ -3029,6 +3179,7 @@ mod pix_table_tests {
             worked: std::sync::atomic::AtomicBool::new(false),
             syncs: std::sync::atomic::AtomicU32::new(0),
             open_events: std::sync::Mutex::new(OpenEvents::default()),
+            thin: std::sync::Mutex::new(None),
         })
     }
 

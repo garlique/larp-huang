@@ -15563,6 +15563,8 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::list::dispatch_x_line(frames);
         #[cfg(feature = "diagnostics")]
+        crate::list::thin_line(frames);
+        #[cfg(feature = "diagnostics")]
         crate::skinstat::line(frames);
         #[cfg(feature = "diagnostics")]
         crate::nullviews::line(frames);
