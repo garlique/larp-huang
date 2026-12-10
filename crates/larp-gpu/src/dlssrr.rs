@@ -41,7 +41,10 @@ pub(crate) const NGX_FEATURE_RAY_RECONSTRUCTION: i32 = 13;
 /// Default DLSS-RR 2nd-gen Transformer preset: F (6) in DLSS 4.5 (`310.9+`).
 const DEFAULT_PRESET: u32 = 6;
 
-static ASKED_ON: AtomicBool = AtomicBool::new(false);
+/// What the menu or the launcher last asked: 0 nothing yet, 1 on, 2 off. A
+/// plain bool could not tell "nobody asked" from "somebody asked for it off",
+/// and this fork's default is now ON, so the difference is the whole question.
+static ASKED_ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static ASKED_PRESET: AtomicU32 = AtomicU32::new(DEFAULT_PRESET);
 static ASKED_HIT_DIST: AtomicBool = AtomicBool::new(true);
 static ASKED_RT_BLEND: AtomicU32 = AtomicU32::new(u32::MAX);
@@ -126,7 +129,7 @@ fn env_shadow_bypass() -> Option<bool> {
 /// Configures whether DLSS Ray Reconstruction is requested for this run
 /// (called by `larp_hle::settings::load` before `dlss::init`).
 pub fn ask(on: bool) {
-    ASKED_ON.store(on, Relaxed);
+    ASKED_ON.store(u8::from(on) + 1, Relaxed);
     sync_shader_rt_cap();
 }
 
@@ -174,7 +177,16 @@ fn sync_shader_rt_cap() {}
 
 /// Opt-in switch: `LARP_DLSS_RR=1` or `dlss_rr = on` in `settings.ini`. Strictly OFF by default.
 pub fn wanted() -> bool {
-    env_wanted().unwrap_or_else(|| ASKED_ON.load(Relaxed))
+    match env_wanted() {
+        Some(on) => on,
+        // Default on in this fork: ray reconstruction answers unless the
+        // player, the launcher or `settings.ini` said otherwise.
+        None => match ASKED_ON.load(Relaxed) {
+            1 => true,
+            2 => false,
+            _ => true,
+        },
+    }
 }
 
 /// Phase 3 `DLSSD.SpecularHitDistance` guide capture (`LARP_DLSS_RR_HIT_DIST` or
