@@ -63,6 +63,119 @@ pub fn packet(data: &[u8], index: usize) -> Option<Packet> {
     })
 }
 
+/// What a read that goes through a stream frame by frame remembers about the
+/// packet it is in: where every frame that begins there begins, in order.
+///
+/// Where the next frame begins is asked once per frame, and the answer needs
+/// that frame's **number** in its packet, because only the last frame to begin
+/// in a packet is followed by that packet's padding rather than by another
+/// frame. With no memory the number is found by walking the packet from its
+/// first frame, every time a frame is read - so reading a packet's frames one
+/// after another, which is exactly what a voice playing a stream does, costs the
+/// square of the frames of a packet. With one, a packet is walked once and every
+/// frame after that is a lookup.
+///
+/// The memory is only used while it is plainly the same memory: the same buffer,
+/// at the same address and of the same length, and the same packet header word
+/// as the one the table was walked out of. Any other ask - another context's
+/// buffer, a seek to another packet, a packet whose bytes changed under us -
+/// walks that packet again, so a stale table costs a walk and never an answer.
+#[derive(Clone)]
+pub struct FrameCursor {
+    /// The buffer the table was walked out of, as its address and length.
+    /// (An address rather than a reference, so a voice's cursor is nothing a
+    /// thread that moves the voice has to think about.)
+    buffer: Option<(usize, usize)>,
+    /// The packet the table is for, and the header word it was walked out of.
+    packet: usize,
+    header: u32,
+    /// The bit each frame of that packet begins at, in the order they begin.
+    /// (At most 63 frames fit a packet's 6-bit count, and this is allocated once
+    /// per voice and reused.)
+    starts: Vec<usize>,
+    /// How many frame steps the last answer cost: none for a lookup, and a
+    /// packet's walk for a packet that had to be started over. Said out because
+    /// it is the whole reason this exists, and the number a test holds it to.
+    steps: u32,
+}
+
+impl Default for FrameCursor {
+    fn default() -> Self {
+        Self { buffer: None, packet: 0, header: 0, starts: Vec::new(), steps: 0 }
+    }
+}
+
+impl FrameCursor {
+    /// The number of the frame beginning at bit `start` of packet `index`, or
+    /// `None` when this table is not for this buffer and packet, or does not
+    /// hold that bit.
+    fn number_of(
+        &self,
+        data: &[u8],
+        index: usize,
+        header: u32,
+        start: usize,
+        walked_whole: bool,
+    ) -> Option<u32> {
+        let (address, length) = self.buffer?;
+        if address != data.as_ptr() as usize
+            || length != data.len()
+            || self.packet != index
+            || self.header != header
+        {
+            return None;
+        }
+        let found = self.starts.iter().position(|&bit| bit == start)? as u32;
+        // (A table that stopped early - a sentinel, a damaged length - cannot
+        // answer for a frame past where it stopped, and the walk that finds out
+        // is the one that would have found the damage. That is `found` being the
+        // last entry of an incomplete table.)
+        (walked_whole || found + 1 < self.starts.len() as u32).then_some(found)
+    }
+
+    /// Walks packet `index` from its first frame and remembers where each frame
+    /// of it begins, with the buffer and header this belongs to.
+    fn walk_packet(&mut self, data: &[u8], index: usize, header: Packet, word: u32, head: usize, packet_end: usize) {
+        self.starts.clear();
+        let mut at = head;
+        let mut steps = 0;
+        while (self.starts.len() as u32) < header.frames {
+            let Some(bits) = frame_bits(data, at, packet_end) else { break };
+            if bits <= LENGTH_BITS as usize || bits == 0x7fff {
+                break;
+            }
+            self.starts.push(at);
+            at += bits;
+            steps += 1;
+        }
+        self.buffer = Some((data.as_ptr() as usize, data.len()));
+        self.packet = index;
+        self.header = word;
+        self.steps = steps;
+    }
+
+    /// Whether the table covers this packet of this buffer whole: the only case
+    /// in which one of its numbers can answer for a frame beyond its end.
+    fn covers_whole(&self, header: Packet) -> bool {
+        self.starts.len() as u32 >= header.frames
+    }
+
+    /// How many frame steps the last [`read_frame_walked`] took to place its
+    /// frame: none for a frame the table already knew, and a packet's walk for a
+    /// packet it had to start over.
+    pub fn last_steps(&self) -> u32 {
+        self.steps
+    }
+}
+
+/// The 32-bit header word of packet `index`, as [`packet`] reads its fields
+/// from. The cursor compares this to know whether its table is still for the
+/// packet it is asked about.
+fn header_word(data: &[u8], index: usize) -> Option<u32> {
+    let start = index.checked_mul(PACKET_BYTES)?;
+    Some(u32::from_be_bytes(data.get(start..)?.get(..4)?.try_into().ok()?))
+}
+
 /// Metadata returned by [`read_frame_into`].
 #[derive(Debug, Clone, Copy)]
 pub struct FrameMeta {
@@ -152,6 +265,25 @@ impl Cursor<'_> {
 /// Reads the frame starting at bit `start` into `out` (cleared and reused),
 /// returning its length and next-frame offset.
 pub fn read_frame_into(data: &[u8], start: usize, out: &mut Vec<u8>) -> Option<FrameMeta> {
+    read_frame_walked(data, start, out, &mut FrameCursor::default())
+}
+
+/// [`read_frame_into`] with a [`FrameCursor`] carried through a read that goes
+/// frame by frame through one stream, which is what a voice does, and what keeps
+/// each frame's number in its packet from walking the packet again.
+///
+/// The cursor answers "where was I" and never "what is here": every field this
+/// returns is the field [`read_frame_into`] returns for the same `data` and
+/// `start`, and a cursor carried across a jump back - a loop end, a seek, a
+/// different context's buffer - stops being believed and is walked again. See
+/// `a_cursor_answers_exactly_as_no_cursor_does` and
+/// `a_cursor_carried_onto_another_stream_costs_a_walk_and_not_a_wrong_answer`.
+pub fn read_frame_walked(
+    data: &[u8],
+    start: usize,
+    out: &mut Vec<u8>,
+    frames: &mut FrameCursor,
+) -> Option<FrameMeta> {
     out.clear();
     let mut cursor = Cursor { data, pos: start };
     let bits = cursor.bits(LENGTH_BITS)? as usize;
@@ -197,7 +329,7 @@ pub fn read_frame_into(data: &[u8], start: usize, out: &mut Vec<u8>) -> Option<F
         out.push((cursor.bits(tail)? << (8 - tail)) as u8);
     }
     let end = cursor.pos;
-    let next = next_frame(data, start, end);
+    let next = next_frame_walking(data, start, end, frames);
     Some(FrameMeta { bits, start, next })
 }
 
@@ -217,32 +349,44 @@ pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
 /// Where the frame after the one at `start`..`end` begins: right after it,
 /// unless it was the last frame to begin in its packet and the rest of that
 /// packet is padding.
-fn next_frame(data: &[u8], start: usize, end: usize) -> Option<usize> {
+/// Where the frame after the one at `start`..`end` begins: right after it, unless
+/// it was the last frame to begin in its packet and the rest of that packet is
+/// padding. `frames` is the memory of a read going through this packet; a read
+/// of one frame passes a fresh one and is answered as it always was.
+fn next_frame_walking(
+    data: &[u8],
+    start: usize,
+    end: usize,
+    frames: &mut FrameCursor,
+) -> Option<usize> {
     let index = start / PACKET_BITS;
     let header = packet(data, index)?;
-    let mut at = index * PACKET_BITS + HEADER_BITS + header.first_frame_bit as usize;
-    let mut number = 0;
+    let head = index * PACKET_BITS + HEADER_BITS + header.first_frame_bit as usize;
     let packet_end = (index + 1) * PACKET_BITS;
-    while at < start {
-        let bits = if at + LENGTH_BITS as usize <= packet_end
-            && let Some(chunk) = data.get(at >> 3..(at >> 3) + 4)
-        {
-            let raw = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-            ((raw << (at & 7)) >> (32 - LENGTH_BITS)) as usize
-        } else {
-            let mut cursor = Cursor { data, pos: at };
-            cursor.bits(LENGTH_BITS)? as usize
-        };
-        // The same rule as `read_frame_into`: a length that does not cover its
-        // own field is not a frame, and `0x7fff` is the end-of-packet sentinel.
-        // A zero length would never move `at`, so a damaged packet would loop
-        // here for good.
-        if bits <= LENGTH_BITS as usize || bits == 0x7fff {
-            return None;
+    // (The frame the reader was last at, or the packet's first: starting the
+    // walk there rather than at the head is the whole of the difference between
+    // reading a stream and re-reading each of its packets. The remembered bit
+    // is checked, not trusted - a cursor carried onto another buffer remembers
+    // a place in a stream that is not this one, and a wrong step there gives a
+    // wrong `number`, which gives a wrong "was this the last frame of the
+    // packet", which is frames skipped or padding decoded as sound. An
+    // answer that walked past its ask is therefore walked again from the head,
+    // which is what a call with no cursor at all does.)
+    // (The number this frame takes in its packet: out of the table when the
+    // table is for this very buffer and packet, and out of a walk of the packet
+    // - which is then remembered, so the frames after it are lookups.)
+    let word = header_word(data, index)?;
+    let number = match frames.number_of(data, index, word, start, frames.covers_whole(header)) {
+        Some(found) => {
+            frames.steps = 0;
+            found
         }
-        at += bits;
-        number += 1;
-    }
+        None => {
+            let (_, walked_number, _, _) = walk_to(data, head, 0, start, packet_end)?;
+            frames.walk_packet(data, index, header, word, head, packet_end);
+            walked_number
+        }
+    };
     let last = number + 1 >= header.frames;
     let mut end = end;
     let end_packet = end / PACKET_BITS;
@@ -269,6 +413,52 @@ fn next_frame(data: &[u8], start: usize, end: usize) -> Option<usize> {
         end = next * PACKET_BITS + HEADER_BITS + header.first_frame_bit as usize;
     }
     (end / 8 < data.len()).then_some(end)
+}
+
+/// Steps frame by frame from `begin` (whose number is `from_number`) until
+/// `start` is reached, and says whether the walk landed on it exactly.
+///
+/// `None` is the frame that is not a frame at all: a length that does not cover
+/// its own field, the `0x7fff` end-of-packet sentinel, or a run past the buffer
+/// - and a zero length would never move `at`, which is why the same rules are
+/// checked here that [`read_frame_walked`] checks.
+fn walk_to(
+    data: &[u8],
+    begin: usize,
+    from_number: u32,
+    start: usize,
+    packet_end: usize,
+) -> Option<(usize, u32, bool, u32)> {
+    let mut at = begin;
+    let mut number = from_number;
+    let mut steps = 0;
+    while at < start {
+        // The same rule as the frame read: a length that does not cover its own
+        // field is not a frame, and `0x7fff` is the end-of-packet sentinel. A
+        // zero length would never move `at`, so a damaged packet would loop
+        // here for good.
+        let bits = frame_bits(data, at, packet_end)?;
+        if bits <= LENGTH_BITS as usize || bits == 0x7fff {
+            return None;
+        }
+        at += bits;
+        number += 1;
+        steps += 1;
+    }
+    Some((at, number, at == start, steps))
+}
+
+/// Reads one frame's length field at bit `at`, whole 32-bit loads where the
+/// field lies inside one packet and the slow bit path at a packet's edge.
+fn frame_bits(data: &[u8], at: usize, packet_end: usize) -> Option<usize> {
+    if at + LENGTH_BITS as usize <= packet_end {
+        if let Some(chunk) = data.get(at >> 3..(at >> 3) + 4) {
+            let raw = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            return Some(((raw << (at & 7)) >> (32 - LENGTH_BITS)) as usize);
+        }
+    }
+    let mut cursor = Cursor { data, pos: at };
+    cursor.bits(LENGTH_BITS).map(|bits| bits as usize)
 }
 
 // Bitstream reading inside a frame.
@@ -2708,6 +2898,155 @@ mod tests {
     }
 
     #[test]
+    /// The cursor is a memory of where the last read stood and nothing else: the
+    /// same stream walked frame by frame answers the same lengths, the same
+    /// starts and the same nexts in the same order, and hands the decoder the
+    /// same bytes.
+    #[test]
+    fn a_cursor_answers_exactly_as_no_cursor_does() {
+        let mut noise = Noise(0x1234_5678_9abc_def0);
+        let (stream, written) = noise_stream(&mut noise, 48, 0);
+        let first = HEADER_BITS + packet(&stream, 0).unwrap().first_frame_bit as usize;
+
+        // Without a memory: the walk of the packet up to the ask, every ask.
+        let mut plain = Vec::new();
+        let mut at = Some(first);
+        while let Some(frame) = at.and_then(|bit| read_frame(&stream, bit)) {
+            plain.push((frame.start, frame.bits, frame.next));
+            at = frame.next;
+        }
+
+        // With one, carried from frame to frame as a voice carries its place.
+        let mut walked = Vec::new();
+        let mut cursor = FrameCursor::default();
+        let mut buf = Vec::new();
+        let mut at = Some(first);
+        while let Some(bit) = at {
+            let Some(meta) = read_frame_walked(&stream, bit, &mut buf, &mut cursor) else { break };
+            assert_eq!(
+                buf,
+                read_frame(&stream, bit).unwrap().data,
+                "frame {} of the same read",
+                walked.len()
+            );
+            walked.push((meta.start, meta.bits, meta.next));
+            at = meta.next;
+        }
+
+        assert!(plain.len() >= written, "{written} frames written, {} read", plain.len());
+        assert_eq!(walked, plain, "the same frames, in the same order, to the bit");
+    }
+
+    /// The reason for the memory, in its own units: how many frame steps the two
+    /// reads take over the same stream. A walked packet answers the frames after
+    /// it for nothing, so the total grows with the frames; without a memory it
+    /// grows with the frames of a packet times the frames.
+    #[test]
+    fn a_stream_read_in_order_walks_each_packet_once_and_not_every_frame_again() {
+        let mut noise = Noise(0xdead_beef_0bad_f00d);
+        let (stream, written) = noise_stream(&mut noise, 48, 0);
+        assert!(written > 200, "frames enough to tell the two apart: {written}");
+        let first = HEADER_BITS + packet(&stream, 0).unwrap().first_frame_bit as usize;
+
+        let steps = |carried: bool| -> u64 {
+            let mut cursor = FrameCursor::default();
+            let mut total = 0;
+            let mut buf = Vec::new();
+            let mut at = Some(first);
+            while let Some(bit) = at {
+                // (A cursor taken fresh per frame is what there was before: it
+                // knows nothing, so it walks the packet from its head.)
+                if !carried {
+                    cursor = FrameCursor::default();
+                }
+                let Some(meta) = read_frame_walked(&stream, bit, &mut buf, &mut cursor) else { break };
+                total += u64::from(cursor.last_steps());
+                at = meta.next;
+            }
+            total
+        };
+
+        let carried = steps(true);
+        let plain = steps(false);
+        assert!(plain > carried, "a memory that costs more than it saves: {carried} vs {plain}");
+        assert!(
+            carried * 3 <= plain,
+            "an in-order read walked {carried} frame steps against {plain} without a memory"
+        );
+    }
+
+    /// A cursor carried onto another stream's buffer is a memory of a stream
+    /// that is not this one. It costs a walk and never an answer: the table is
+    /// only read for the buffer, the packet and the header it was walked out of.
+    #[test]
+    fn a_cursor_carried_onto_another_stream_costs_a_walk_and_not_a_wrong_answer() {
+        let mut noise = Noise(7);
+        let (one, _) = noise_stream(&mut noise, 24, 0);
+        let (other, _) = noise_stream(&mut noise, 24, 0);
+        let head = |stream: &[u8]| HEADER_BITS + packet(stream, 0).unwrap().first_frame_bit as usize;
+
+        // Stand the cursor at the end of one stream's last packet.
+        let mut cursor = FrameCursor::default();
+        let mut buf = Vec::new();
+        let mut at = Some(head(&one));
+        while let Some(bit) = at {
+            let Some(meta) = read_frame_walked(&one, bit, &mut buf, &mut cursor) else { break };
+            at = meta.next;
+        }
+        assert!(cursor.buffer.is_some(), "the cursor remembers a packet of the first stream");
+
+        // Read the other stream with it, frame by frame: every answer is the
+        // answer the same read with no memory gives.
+        let mut seen = 0;
+        let mut at = Some(head(&other));
+        while let Some(bit) = at {
+            let walked = read_frame_walked(&other, bit, &mut buf, &mut cursor);
+            let plain = read_frame(&other, bit).map(|f| (f.start, f.bits, f.next));
+            assert_eq!(
+                walked.map(|m| (m.start, m.bits, m.next)),
+                plain,
+                "frame {seen} of a stream the cursor was not walked in"
+            );
+            at = walked.and_then(|m| m.next);
+            seen += 1;
+        }
+        assert!(seen > 50, "the other stream was read through: {seen} frames");
+    }
+
+    /// A packet whose bytes changed under a read is a table that stopped being
+    /// true. The header word is what says so, before any of its numbers are
+    /// used.
+    #[test]
+    fn a_packet_that_changed_its_header_is_walked_again() {
+        let mut noise = Noise(0xabcd);
+        let (mut stream, _) = noise_stream(&mut noise, 8, 0);
+        let first = HEADER_BITS + packet(&stream, 0).unwrap().first_frame_bit as usize;
+
+        let mut cursor = FrameCursor::default();
+        let mut buf = Vec::new();
+        let answers = |stream: &[u8], bit: usize| {
+            read_frame(stream, bit).map(|f| (f.start, f.bits, f.next))
+        };
+
+        // The first frame of a packet walks it; the same frame again is answered
+        // out of the table, which is what "the packet was walked once" means.
+        let asked = read_frame_walked(&stream, first, &mut buf, &mut cursor).map(|m| (m.start, m.bits, m.next));
+        assert_eq!(asked, answers(&stream, first));
+        assert!(cursor.last_steps() > 0, "the packet was walked for the first frame read out of it");
+        let again = read_frame_walked(&stream, first, &mut buf, &mut cursor).map(|m| (m.start, m.bits, m.next));
+        assert_eq!(again, answers(&stream, first));
+        assert_eq!(cursor.last_steps(), 0, "the second ask came out of the table, not out of a walk");
+
+        // The same buffer, a packet that now claims one more frame: the table is
+        // for a packet that no longer exists, so its numbers are not used.
+        let word = u32::from_be_bytes(stream[..4].try_into().unwrap());
+        let one_more = (word & !(0x3f << 26)) | ((((word >> 26) + 1) & 0x3f) << 26);
+        stream[..4].copy_from_slice(&one_more.to_be_bytes());
+        let changed = read_frame_walked(&stream, first, &mut buf, &mut cursor).map(|m| (m.start, m.bits, m.next));
+        assert!(cursor.last_steps() > 0, "a packet whose header changed was walked again");
+        assert_eq!(changed, answers(&stream, first), "and the answer is the one with no memory at all");
+    }
+
     fn next_frame_stops_on_end_sentinel_before_start() {
         let mut data = vec![0u8; 2 * PACKET_BYTES];
         data[0..4].copy_from_slice(&(3u32 << 26).to_be_bytes());
@@ -2715,7 +3054,10 @@ mod tests {
         put_bits(&mut data, HEADER_BITS, LENGTH_BITS, 0x7fff);
         put_bits(&mut data, HEADER_BITS + 64, LENGTH_BITS, 40);
 
-        assert_eq!(next_frame(&data, HEADER_BITS + 64, HEADER_BITS + 104), None);
+        assert_eq!(
+            next_frame_walking(&data, HEADER_BITS + 64, HEADER_BITS + 104, &mut FrameCursor::default()),
+            None
+        );
         assert_eq!(read_frame(&data, HEADER_BITS + 64).unwrap().next, None);
     }
 }
