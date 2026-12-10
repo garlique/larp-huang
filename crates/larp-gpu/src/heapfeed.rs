@@ -784,7 +784,27 @@ pub(crate) fn check_on() -> bool {
 }
 
 fn feed() -> std::sync::MutexGuard<'static, Feed> {
-    FEED.lock().unwrap_or_else(|e| e.into_inner())
+    // Diagnostics builds ask first whether the lock is free, which is what makes
+    // "this one had to wait" a count rather than a guess about a duration; a
+    // plain build goes straight to the lock and pays nothing.
+    #[cfg(feature = "diagnostics")]
+    if let Ok(held) = FEED.try_lock() {
+        return held;
+    }
+    #[cfg(feature = "diagnostics")]
+    let asked = std::time::Instant::now();
+    let held = FEED.lock().unwrap_or_else(|e| e.into_inner());
+    // (What one lock costs is a number before it is a design: every thread that
+    // announces a range of the fed heap comes through here, so the waits and the
+    // time in them are the whole case for or against splitting the feed into
+    // shards.)
+    #[cfg(feature = "diagnostics")]
+    {
+        use crate::copystat::{C, add};
+        add(C::FeedLockWaits, 1);
+        add(C::FeedLockUs, asked.elapsed().as_micros() as u64);
+    }
+    held
 }
 
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
