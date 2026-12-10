@@ -19692,6 +19692,10 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             bottom: height as i32,
         };
         AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, false)?;
+        // A console box never dims its display while a game runs, and the
+        // title never asks; from the window the player looks at, neither do we
+        // (crate::awake).
+        crate::awake::keep_awake();
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
