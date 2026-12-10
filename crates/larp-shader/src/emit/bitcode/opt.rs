@@ -3763,6 +3763,95 @@ mod tests {
         k2.m.write();
     }
 
+    /// Two descriptor-heap handles over one index, annotated one uniform and one
+    /// non-uniform, mean different things to the driver: the first is one
+    /// descriptor for the wave, the second is the descriptor each lane asked for.
+    /// Commoning them is how a compiled program ends up reading one texture for
+    /// lanes that named another, and it is the class of bug another fork fixed by
+    /// keeping the two handle kinds apart through its folds (`#1723`'s
+    /// `heap_index_kinds`, and the same shape in its `fold_uniform_wave_reads`).
+    ///
+    /// Asserted in both directions: differing annotations are never joined, and
+    /// two handles that really are the same handle are still joined - a guard that
+    /// only ever passes because nothing is ever merged proves nothing.
+    #[test]
+    fn a_heap_handles_lane_uniformity_is_part_of_which_handle_it_is() {
+        /// A `main` that annotates one index twice (with the two `uniformity`
+        /// bits given), reads a buffer through each handle, and writes both
+        /// reads out so neither handle is dead and the optimiser may not drop
+        /// its way out of the question.
+        fn builds(uniformity: [u32; 2]) -> Kit {
+            let mut k = kit();
+            let i32t = k.m.int(32);
+            let fty = k.m.func_ty(i32t, vec![i32t, i32t]);
+            let annotate = k.m.function("dx.op.annotateHandle", fty, Some(Attr::ReadNone), false);
+            let index = k.m.i32(7);
+            let mut handles = Vec::new();
+            for bits in uniformity {
+                let props = k.m.i32(bits);
+                let h = k.m.call(k.b, annotate, vec![index, props]);
+                handles.push(h);
+            }
+            let (a, b) = (handles[0], handles[handles.len() - 1]);
+            let zero = k.m.i32(0);
+            let ra = k.m.call(k.b, k.reads, vec![zero, a]);
+            let rb = k.m.call(k.b, k.reads, vec![zero, b]);
+            k.m.call(k.b, k.writes, vec![zero, ra]);
+            k.m.call(k.b, k.writes, vec![zero, rb]);
+            k.m.terminate(k.b, Term::Ret);
+            let _ = annotate;
+            k
+        }
+
+        /// The handles the surviving buffer loads read through, as the props each
+        /// was annotated with.
+        fn annotated(k: &Kit) -> Vec<u32> {
+            let mut props = Vec::new();
+            for &i in &k.m.blocks[k.b].body {
+                let Op::Call(f, args) = &k.m.insts[i as usize].op else { continue };
+                if !k.m.funcs[*f as usize].name.contains("bufferLoad") {
+                    continue;
+                }
+                let V::Inst(h) = args[1] else { continue };
+                let Op::Call(g, inner) = &k.m.insts[h as usize].op else { continue };
+                assert!(
+                    k.m.funcs[*g as usize].name.contains("annotateHandle"),
+                    "a load reading through something but a handle"
+                );
+                let V::Const(bits) = inner[1] else { continue };
+                let (_, c) = &k.m.consts[bits as usize];
+                let Const::Int(value) = c else { unreachable!("props are an i32") };
+                props.push(*value as u32);
+            }
+            props.sort_unstable();
+            props
+        }
+
+        // (0 and 1: the two uniformity bits of the real annotation's props.)
+        let mut k = builds([0, 1]);
+        k.m.optimise(ALL);
+        assert_eq!(
+            annotated(&k),
+            vec![0, 1],
+            "a uniform and a non-uniform handle over one index stayed two handles"
+        );
+
+        // The same handle asked for twice: joined, as any commoning should join
+        // it, which is what makes the assertion above a fact about uniformity
+        // rather than about an optimiser that merges nothing.
+        let mut k = builds([1, 1]);
+        k.m.optimise(ALL);
+        // (One answer, not two: identical handles make identical loads, and the
+        // loads going to one is what proves the two handles were ever compared
+        // with each other at all.)
+        assert_eq!(annotated(&k), vec![1], "one handle for two identical annotations");
+        let same = k.m.blocks[k.b].body.iter().filter(|&&i| match &k.m.insts[i as usize].op {
+            Op::Call(f, _) if k.m.funcs[*f as usize].name.contains("annotateHandle") => true,
+            _ => false,
+        }).count();
+        assert_eq!(same, 1, "one annotation instruction for two identical handles");
+    }
+
     #[test]
     fn bitcast_select_fold() {
         // 1. Fold `bitcast(select(c, bc(fa), undef_i)) -> select(c, fa, undef_f)`.
