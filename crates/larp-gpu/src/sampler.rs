@@ -47,7 +47,7 @@ impl Fields {
         } else {
             linear(self.min) << 4 | linear(self.mag) << 2 | u32::from(self.mip == 2)
         };
-        D3D12_SAMPLER_DESC {
+        let mut desc = D3D12_SAMPLER_DESC {
             Filter: D3D12_FILTER((reduction << 7 | filter) as i32),
             AddressU: D3D12_TEXTURE_ADDRESS_MODE(self.address[0] as i32),
             AddressV: D3D12_TEXTURE_ADDRESS_MODE(self.address[1] as i32),
@@ -67,7 +67,15 @@ impl Fields {
             } else {
                 self.max_lod
             },
+        };
+        // The title's own bias, plus what the render scale asks for (crate::mipbias):
+        // nothing at all unless a player asked for it.
+        let before = desc.MipLODBias;
+        crate::mipbias::apply(&mut desc);
+        if desc.MipLODBias != before {
+            crate::mipbias::note_applied();
         }
+        desc
     }
 }
 
