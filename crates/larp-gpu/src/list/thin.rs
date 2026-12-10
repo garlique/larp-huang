@@ -110,6 +110,31 @@ pub(crate) enum Call {
     /// live - and the `crate::pipeline::bound` note, which is what starts a
     /// pipeline compiling, still happens at the call.
     SetPipeline { pipeline: usize },
+    /// `SetGraphicsRoot32BitConstant(s)` and the compute pair: the slot, where in
+    /// it the values land, and a copy of the values. The most numerous calls a
+    /// frame makes after the draws.
+    Constants {
+        compute: bool,
+        slot: u32,
+        offset: u32,
+        values: Box<[u32]>,
+    },
+    /// `SetGraphicsRootDescriptorTable` and the compute pair: the handle is a
+    /// number the state keeps, and what it names is read when a draw emits, as it
+    /// always has been.
+    Table {
+        compute: bool,
+        slot: u32,
+        handle: u64,
+    },
+    /// `RSSetShadingRate`, with the two combiners copied out of the title's
+    /// pointer (or `None`, which leaves them as they are).
+    ShadingRate {
+        base_rate: u32,
+        combiners: Option<[u32; 2]>,
+    },
+    /// The title's quad sample mask.
+    QuadMask { mask: u64 },
 }
 
 /// Whether list calls are written down at all.
@@ -437,6 +462,32 @@ mod tests {
             Call::DepthBounds { min: 0.25, max: 1.0 },
             Call::Topology { topology: 3 },
             Call::SetPipeline { pipeline: 0xdead_beef },
+            Call::Constants {
+                compute: false,
+                slot: 2,
+                offset: 1,
+                values: vec![7, 8, 9].into_boxed_slice(),
+            },
+            Call::Constants {
+                compute: true,
+                slot: 0,
+                offset: 0,
+                values: Box::new([1]),
+            },
+            Call::Table {
+                compute: false,
+                slot: 3,
+                handle: 0x7fff_0000,
+            },
+            Call::ShadingRate {
+                base_rate: 0x18,
+                combiners: Some([1, 2]),
+            },
+            Call::ShadingRate {
+                base_rate: 0,
+                combiners: None,
+            },
+            Call::QuadMask { mask: 0xffff_ffff_ffff_ffff },
         ];
         for call in &calls {
             assert!(stream.record(call.clone()), "recorded");

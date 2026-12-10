@@ -251,6 +251,22 @@ impl List {
             crate::list::thin::Call::SetPipeline { pipeline } => {
                 state.set_pipeline(pipeline as crate::object::This)
             }
+            crate::list::thin::Call::Constants {
+                compute,
+                slot,
+                offset,
+                ref values,
+            } => state.set_constants(compute, slot, values, offset),
+            crate::list::thin::Call::Table {
+                compute,
+                slot,
+                handle,
+            } => state.set_table(compute, slot, handle),
+            crate::list::thin::Call::ShadingRate {
+                base_rate,
+                combiners,
+            } => state.set_shading_rate(list, base_rate, combiners),
+            crate::list::thin::Call::QuadMask { mask } => state.set_quad_mask(mask),
             crate::list::thin::Call::VertexBuffers { start, count, ref views } => {
                 if views.is_empty() && count > 0 {
                     state.clear_vertex_buffers(start, count);
@@ -2344,6 +2360,15 @@ mod state {
     ) {
         // SAFETY: null, or two dwords of the title's.
         let combiners = unsafe { combiners.as_ref().copied() };
+        if crate::list::defer(
+            this,
+            crate::list::thin::Call::ShadingRate {
+                base_rate,
+                combiners,
+            },
+        ) {
+            return;
+        }
         with_state(this, |list, s| {
             s.set_shading_rate(list, base_rate, combiners)
         });
@@ -2353,6 +2378,9 @@ mod state {
         with_state(this, |list, s| s.set_shading_rate_image(list, image));
     }
     pub(super) extern "system" fn quad_mask(this: This, mask: u64) {
+        if crate::list::defer(this, crate::list::thin::Call::QuadMask { mask }) {
+            return;
+        }
         with_state(this, |_, s| s.set_quad_mask(mask));
     }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
@@ -2360,13 +2388,44 @@ mod state {
     }
     pub(super) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
         let _zone = larp_tracy::zone_fine!("list: table");
+        if crate::list::defer(
+            this,
+            crate::list::thin::Call::Table {
+                compute: true,
+                slot,
+                handle,
+            },
+        ) {
+            return;
+        }
         with_state(this, |_, s| s.set_table(true, slot, handle));
     }
     pub(super) extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
         let _zone = larp_tracy::zone_fine!("list: table");
+        if crate::list::defer(
+            this,
+            crate::list::thin::Call::Table {
+                compute: false,
+                slot,
+                handle,
+            },
+        ) {
+            return;
+        }
         with_state(this, |_, s| s.set_table(false, slot, handle));
     }
     pub(super) extern "system" fn compute_constant(this: This, slot: u32, value: u32, offset: u32) {
+        if crate::list::defer(
+            this,
+            crate::list::thin::Call::Constants {
+                compute: true,
+                slot,
+                offset,
+                values: Box::new([value]),
+            },
+        ) {
+            return;
+        }
         with_state(this, |_, s| s.set_constants(true, slot, &[value], offset));
     }
     pub(super) extern "system" fn graphics_constant(
@@ -2375,6 +2434,17 @@ mod state {
         value: u32,
         offset: u32,
     ) {
+        if crate::list::defer(
+            this,
+            crate::list::thin::Call::Constants {
+                compute: false,
+                slot,
+                offset,
+                values: Box::new([value]),
+            },
+        ) {
+            return;
+        }
         with_state(this, |_, s| s.set_constants(false, slot, &[value], offset));
     }
     pub(super) extern "system" fn compute_constants(
@@ -2385,6 +2455,17 @@ mod state {
         offset: u32,
     ) {
         let _zone = larp_tracy::zone_fine!("list: constants");
+        if crate::list::defer(
+            this,
+            crate::list::thin::Call::Constants {
+                compute: true,
+                slot,
+                offset,
+                values: items(values, count).to_vec().into_boxed_slice(),
+            },
+        ) {
+            return;
+        }
         with_state(this, |_, s| {
             s.set_constants(true, slot, items(values, count), offset)
         });
@@ -2397,6 +2478,17 @@ mod state {
         offset: u32,
     ) {
         let _zone = larp_tracy::zone_fine!("list: constants");
+        if crate::list::defer(
+            this,
+            crate::list::thin::Call::Constants {
+                compute: false,
+                slot,
+                offset,
+                values: items(values, count).to_vec().into_boxed_slice(),
+            },
+        ) {
+            return;
+        }
         with_state(this, |_, s| {
             s.set_constants(false, slot, items(values, count), offset)
         });
