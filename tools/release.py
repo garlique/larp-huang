@@ -239,6 +239,9 @@ FORK_DEFAULTS = [
     "  LARP_WEATHER_FIX=0, off, false or no leaves it as the title has it (2fc564e)",
     "the endless instance-map lookup that freezes a render worker is bounded;",
     "  LARP_TINT_FIX=0, off, false or no leaves the title's own probe in place",
+    "the fed graphics heap is written by the CPU straight into card memory, not",
+    "  through the copy queue (from Vespera, 9b723de); LARP_FED_IN_PLACE=0 and",
+    "  LARP_FED_UNLOCKED=0 put the copies back",
 ]
 
 
