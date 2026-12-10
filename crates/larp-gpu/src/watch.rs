@@ -41,13 +41,36 @@ pub(crate) fn dirty4k() -> bool {
     *ON.get_or_init(|| crate::harvest::on("LARP_DIRTY_4K", true))
 }
 
+/// Which 4 KiB of a tracked page one entry of `GetWriteWatch`'s answer names.
+///
+/// The step is the widest thing the kernel can say about an address, and for memory
+/// committed the way the title's is it reports one entry per 64 KiB - as wide as the
+/// page we track at. Such an entry means *somewhere in this page*, not *at the 4 KiB
+/// the reported address happens to fall in*, and the difference is not conservative
+/// in the right direction: naming one sub-page of a coarse report tells the copier to
+/// bring 4 KiB of a page whose other 60 KiB the title overwrote, and the picture keeps
+/// the bytes the refresh was supposed to carry. So a report at least as wide as a
+/// tracked page names all of it, which is what [`promote_sub_whole`] says when there
+/// are no bits to be had at all.
+#[inline]
+fn page_bits(at: usize, granularity: usize, whole: bool) -> u16 {
+    if whole {
+        u16::MAX
+    } else {
+        1 << ((at % PAGE) / KERNEL_PAGE)
+    }
+}
+
 /// Notes the answer of one `GetWriteWatch` (`count` entries of `found`): every
 /// 64 KiB page it touched gets its
 /// note in the journal, and - with [`dirty4k`] - the 4 KiB bits of it in the sub
 /// journal, whose entry says which asking the bits belong to and which one they
 /// replaced.
-fn note_found(j: &mut Journal, now: u64, count: usize) {
+/// `granularity` is the step the kernel said it reports at, in bytes, from the
+/// same ask as `found`: [`page_bits`] turns the answer into the bits of each page.
+fn note_found(j: &mut Journal, now: u64, count: usize, granularity: usize) {
     let d4k = dirty4k();
+    let whole = granularity >= PAGE;
     let mut last_page = usize::MAX;
     let mut last_mask = 0u16;
     // (The kernel's answer is ascending by address, so a page's bits arrive in one
@@ -74,7 +97,7 @@ fn note_found(j: &mut Journal, now: u64, count: usize) {
             last_page = page;
             last_mask = 0;
         }
-        last_mask |= 1 << ((at % PAGE) / KERNEL_PAGE);
+        last_mask |= page_bits(at, granularity, whole);
     }
     if last_page != usize::MAX {
         flush(j, last_page, last_mask);
@@ -608,7 +631,7 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
         slow(started.elapsed().as_micros() as u64);
     }
     let now = j.ahead_asked;
-    note_found(j, now, count);
+    note_found(j, now, count, granularity as usize);
     true
 }
 
@@ -737,7 +760,7 @@ pub(crate) fn writes_into(
     }
     j.asked += 1;
     let now = j.asked;
-    note_found(j, now, count);
+    note_found(j, now, count, granularity as usize);
     for page in guarded {
         note_whole(j, page, now);
     }
@@ -2435,6 +2458,47 @@ mod tests {
         record_sub_entry(&mut one, 7, 4, 0, 0b0001);
         promote_sub_whole(&mut one, 7, 4, 0);
         assert_eq!(one[&7], (4, 0, u16::MAX), "the same asking: the entry's own predecessor");
+    }
+
+    /// The step is part of what an entry of the answer means. A report as wide as a
+    /// tracked page - the common case, for memory committed the way the title's is -
+    /// says *somewhere in this page*, and bits naming one 4 KiB of it would tell a
+    /// refresh to carry 4 KiB of a page whose other 60 KiB the title overwrote: the
+    /// stale bytes stay in the picture, which is the one thing the copy exists to
+    /// prevent. A report at the kernel's own page may say one sub-page, and does.
+    #[test]
+    fn a_report_wider_than_a_tracked_page_names_all_of_it() {
+        // (The two boundaries, said rather than assumed: only a step at least as wide
+        // as a tracked page is treated as naming the whole of one.)
+        assert!(page_bits(PAGE * 3, PAGE, true) == u16::MAX, "a 64 KiB step: the whole page");
+        assert!(page_bits(PAGE * 7 + 9 * KERNEL_PAGE, PAGE, true) == u16::MAX, "wherever in it the entry points");
+        assert_eq!(page_bits(PAGE * 7 + 5 * KERNEL_PAGE, KERNEL_PAGE, false), 1 << 5, "a 4 KiB step: the sub-page it names");
+        assert_eq!(page_bits(PAGE * 7, KERNEL_PAGE, false), 1, "and the first of them");
+
+        // (The whole path, which is what a refresh reads: a coarse answer leaves a
+        // page note whose bits name every sub-page, so nothing downstream can cut the
+        // copy to a quarter sixteenth of it.)
+        let mut j = Journal {
+            asked: 0,
+            written: crate::shadow::WrittenPages::new(),
+            sub: BTreeMap::new(),
+            found: vec![PAGE * 3, PAGE * 4 + 3 * KERNEL_PAGE],
+            ahead: Vec::new(),
+            ahead_asked: 0,
+            kept: false,
+        };
+        note_found(&mut j, 11, 2, PAGE);
+        assert_eq!(j.written.get(&3).copied(), Some(11), "both pages noted");
+        assert_eq!(j.written.get(&4).copied(), Some(11), "at this asking");
+        if dirty4k() {
+            assert_eq!(j.sub[&3], (11, 0, u16::MAX), "the entry at the page's start");
+            assert_eq!(j.sub[&4], (11, 0, u16::MAX), "and the one pointing inside the page");
+        } else {
+            // (Bits off: the entry says "all of it" for a different reason, and the
+            // copier's answer is the same.)
+            assert_eq!(j.sub[&3], (11, 0, u16::MAX), "off: whole because there are no bits");
+            assert_eq!(j.sub[&4], (11, 0, u16::MAX), "off: the same for the other page");
+        }
     }
 
     /// The answer's room, in entries: sixteen per console page while the kernel
