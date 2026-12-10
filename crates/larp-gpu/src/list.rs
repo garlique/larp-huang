@@ -234,6 +234,19 @@ impl List {
             crate::list::thin::Call::Dispatch { x, y, z, threads } => state.dispatch(list, x, y, z, threads),
             crate::list::thin::Call::DispatchMesh { x } => state.dispatch_mesh(list, x),
             crate::list::thin::Call::IndexBuffer { view } => state.set_index_buffer(view.as_ref()),
+            crate::list::thin::Call::Viewports { ref viewports } => {
+                state.set_viewports(list, viewports)
+            }
+            crate::list::thin::Call::Scissors { ref rects } => state.set_scissors(list, rects),
+            crate::list::thin::Call::BlendFactor { factor } => {
+                state.set_blend_factor(list, factor.as_ref())
+            }
+            crate::list::thin::Call::StencilRef { reference } => {
+                state.set_stencil_ref(list, reference)
+            }
+            crate::list::thin::Call::DepthBounds { min, max } => {
+                state.set_depth_bounds(list, min, max)
+            }
             crate::list::thin::Call::VertexBuffers { start, count, ref views } => {
                 if views.is_empty() && count > 0 {
                     state.clear_vertex_buffers(start, count);
@@ -2261,21 +2274,46 @@ mod state {
     ) {
         // (Through the draw state, which keeps them for the host list
         // that continues this one after a cut: `State::replay`.)
+        if crate::list::defer(
+            this,
+            crate::list::thin::Call::Viewports {
+                viewports: items(viewports, count).to_vec().into_boxed_slice(),
+            },
+        ) {
+            return;
+        }
         with_state(this, |list, s| s.set_viewports(list, items(viewports, count)));
     }
     pub(super) extern "system" fn scissors(this: This, count: u32, rects: *const RECT) {
+        if crate::list::defer(
+            this,
+            crate::list::thin::Call::Scissors {
+                rects: items(rects, count).to_vec().into_boxed_slice(),
+            },
+        ) {
+            return;
+        }
         with_state(this, |list, s| s.set_scissors(list, items(rects, count)));
     }
     pub(super) extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
-        with_state(this, |list, s| {
-            // SAFETY: the title passes four floats or null.
-            s.set_blend_factor(list, unsafe { factor.as_ref() })
-        });
+        // SAFETY: the title passes four floats or null; the four are copied here,
+        // which is what lets the call wait.
+        let copied = unsafe { factor.as_ref() }.copied();
+        if crate::list::defer(this, crate::list::thin::Call::BlendFactor { factor: copied }) {
+            return;
+        }
+        with_state(this, |list, s| s.set_blend_factor(list, unsafe { factor.as_ref() }));
     }
     pub(super) extern "system" fn stencil_ref(this: This, reference: u32) {
+        if crate::list::defer(this, crate::list::thin::Call::StencilRef { reference }) {
+            return;
+        }
         with_state(this, |list, s| s.set_stencil_ref(list, reference));
     }
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
+        if crate::list::defer(this, crate::list::thin::Call::DepthBounds { min, max }) {
+            return;
+        }
         with_state(this, |list, s| s.set_depth_bounds(list, min, max));
     }
     /// `RSSetShadingRate(base rate, combiners)`: the combiners are null (both

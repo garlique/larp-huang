@@ -89,6 +89,19 @@ pub(crate) enum Call {
         count: u32,
         views: Box<[crate::draw::VertexView]>,
     },
+    /// `RSSetViewports`, with the title's array copied.
+    Viewports {
+        viewports: Box<[windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT]>,
+    },
+    /// `RSSetScissorRects`, with the title's array copied.
+    Scissors { rects: Box<[windows::Win32::Foundation::RECT]> },
+    /// `OMSetBlendFactor`, with the four floats copied, or `None` for the null
+    /// pointer the title passes to leave the factor as it is.
+    BlendFactor { factor: Option<[f32; 4]> },
+    /// `OMSetStencilRef`.
+    StencilRef { reference: u32 },
+    /// `RSSetDepthBounds`.
+    DepthBounds { min: f32, max: f32 },
 }
 
 /// Whether list calls are written down at all.
@@ -390,6 +403,30 @@ mod tests {
             },
             // (The null array: no views, but the slots it names are cleared.)
             Call::VertexBuffers { start: 0, count: 3, views: Box::new([]), },
+            Call::Viewports {
+                viewports: vec![windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT {
+                    TopLeftX: 0.0,
+                    TopLeftY: 0.0,
+                    Width: 1920.0,
+                    Height: 1080.0,
+                    MinDepth: 0.0,
+                    MaxDepth: 1.0,
+                }]
+                .into_boxed_slice(),
+            },
+            Call::Scissors {
+                rects: vec![windows::Win32::Foundation::RECT {
+                    left: 0,
+                    top: 0,
+                    right: 1280,
+                    bottom: 720,
+                }]
+                .into_boxed_slice(),
+            },
+            Call::BlendFactor { factor: Some([1.0, 0.5, 0.25, 0.0]) },
+            Call::BlendFactor { factor: None },
+            Call::StencilRef { reference: 7 },
+            Call::DepthBounds { min: 0.25, max: 1.0 },
         ];
         for call in &calls {
             assert!(stream.record(call.clone()), "recorded");
