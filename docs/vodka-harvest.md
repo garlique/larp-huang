@@ -8,10 +8,30 @@ This branch exists so that `main` (known-good, measured) can be driven against
 nothing lands without an off switch, so a bad one is turned off in `launch.ps1` without a
 rebuild and without touching the others.
 
-Revision 2 — every item below was re-checked by reading our own tree as if implementing it.
-Three items died in that pass (V-06, V-21, V-22 — they described work we already do or a
-spin we do not have), one was re-scoped by the owner's decision (V-01: we do not write
-driver settings), and the rest now carry the exact function they land in.
+Revision 3. The goal of this branch is one thing: **their frame rate.** Every performance
+mechanism they have goes in, each behind its own switch, and every one of them is judged on
+our hardware against `main` — not judged by reading.
+
+Revision 2 dropped three items (V-06, V-21, V-22) on the static argument that our tree
+already had the capability. **That argument is withdrawn.** "We already create a compute
+queue" and "our residency calls are legal" say nothing about whether the CPU time goes
+where it should or whether our priority choices are right on an 8 GB card at 85 % VRAM. All
+three are live again, as measurement work with a switch at the end, and every other item
+carries the exact function it lands in.
+
+Only V-01 changed by decision rather than by evidence: we do not write the user's NVIDIA
+driver profile, because that needs administrator rights and outlives the program. That one
+stays a warning on the paper that ships.
+
+## Landed on this branch
+
+| Item | Commit | Switch to A/B |
+| --- | --- | --- |
+| **V-07** EcoQoS refused, process-wide and per compile thread | `818a36ca` | none — take it out by reverting; watch a warm-start compile after an Alt-Tab |
+| **V-02** the title's priority raises capped, its boost refusal refused | `05f117c4` | `LARP_TITLE_PRIORITY_MAX=off` (and `LARP_PRIORITY_BOOST=allow`) vs unset — judged by ear and by p99 |
+
+Both are `Cache: NONE`, `cargo test -p larp-hle -p larp-gpu` green (378 + 594), diagnostics
+build clean, **not yet run in game** — which is what the A/B against `main` is for.
 
 ## 0. Method, and what it says about their numbers
 
@@ -142,12 +162,18 @@ outlives the program, and it stays after the program is gone. That is the user's
   hashes from launch 2 on, which would shrink this to "never skip them on a cold cache".
 - **Cache:** NONE. **Risk:** med. **Effort:** S/M.
 
-### V-06 · ~~Streaming-refusal backoff~~ — **DROPPED (dry run)**
-`backoff`, `yield_now`, `spin_loop` and any wait/sleep do not exist in our
-`cardmem.rs` / `mips.rs` / `texheap.rs` streaming paths (verified: the only spins in
-`larp-gpu` are `descriptor/host.rs:5334` and `draw.rs:8694/8742`). Their `#3746` fixed a
-loop in *their* pager. **No port site; would be inventing a mechanism to fix.** Re-open only
-if a profile on a 6 GB card shows one of our threads hot while the budget is full.
+### V-06 · Streaming-refusal backoff — **live again (the static reason for dropping it was not a reason)**
+The dry run found no spin loop in our `cardmem.rs` / `mips.rs` / `texheap.rs` — but that is
+not the same as "we do not burn a core here". Two possibilities and they look identical in a
+profile of our own threads:
+1. our refusal returns to the title and **the title's** thread spins on our wait, so the
+   burned core is real and invisible to this grep;
+2. our path really waits (`stall`, `Condvar`, the fence) and there is nothing to back off.
+**Do:** profile a 6 GB (or `--stream-budget 2000`) drive with `LARP_CARD_TIMES=1` plus a
+thread-cold list, find what a saturated streaming budget actually costs us, and take their
+backoff mechanism if the answer is a hot thread. If it is not, the item closes on a number
+rather than on a grep.
+**Effort:** S to answer, S–M to land.
 
 ### V-07 · EcoQoS: the execution-speed half
 - **Them:** v0.4.2 — process opts out of `PROCESS_POWER_THROTTLING_EXECUTION_SPEED` as well
@@ -318,27 +344,37 @@ The dry run found the quadratic walk: `larp-formats/src/xma.rs:220 next_frame` s
   `LARP_TEX_BLOCK_MB` is a knob, not a win.
 - **Cache:** NONE. **Risk:** med. **Effort:** S–M.
 
-### V-21 · ~~Async compute~~ — **GONE IN THE DRY RUN**
-We already create and use a second queue: `host.rs:3202 let compute: ID3D12CommandQueue`,
-`:3243 queues: [queue, compute]`, the cross-queue fence pair (`sends_signal` / the compute
-queue's wait, `:5305`, `:5868`, `:9448`, `:9502`), an explicit overlap rule
-(`:5900` "non-RT compute still overlaps freely") and per-queue timing in the report
-(`:2246-2257`). Their claim describes a capability we have. **What remains is one question,
-not a port:** does the title's `async_compute_enabled` (`larp-game/src/settings.rs:594`,
-`subrender.rs:185 async_compute: Site`) route its lists to that queue, or only set a title
-flag? Answer that in a log read, then either close it or open a real item.
+### V-21 · Async compute, actually overlapped — **live again**
+We do create a second queue (`host.rs:3202`, `:3243 queues: [queue, compute]`, the
+cross-queue fences at `:5305`/`:5868`/`:9448`/`:9502`, the overlap rule at `:5900`, per-queue
+timings at `:2246-2257`) — and I have **no evidence that our GPU time is balanced across
+them.** They ship a default-on async compute as part of the city CPU pack, so the burden of
+proof is ours: read the two queue times off `LARP_CARD_TIMES` on the same drive and see
+whether the compute queue is idle while the graphics queue is the frame.
+**Do:** (a) instrument what reaches `compute` today (whose lists, what fraction of a frame's
+work); (b) if the title's compute is not there, route it — `async_compute_enabled`
+(`larp-game/src/settings.rs:594`) and `subrender.rs:185 async_compute: Site` are the switches
+in the title, and the layer's list→queue choice is the port site;
+(c) `LARP_ASYNC_COMPUTE` on this branch, off-switch in `launch.ps1`.
+**Risk:** high (cross-queue barriers, device removal). **Effort:** M–L. **Oracle value:**
+high — this and V-14/V-15 are where a CPU-bound city frame is actually won.
 
-### V-22 · ~~Residency/`placeline`~~ — **residency half DROPPED**
-Their "illegal `SetResidencyPriority` on placed mip textures (`0x887A0001`)" fixed their own
-bug. Ours is written against the rule and says so: `residency.rs:24` *"D3D12 requires
-`SetResidencyPriority` to be called on committed resources or on the owning `ID3D12Heap`
-(never on placed resources)"*, and every call site is committed or a heap
-(`dlssfg.rs:861-868` `CreateCommittedResource` → `set_resource`, `heaps.rs:260 set_heap`,
-`host.rs:14992/15065/18663/18834/18943/19017`, `mvfg.rs:293`), with a test asserting zero
-residency errors (`residency.rs:329`). Nothing to take.
-**Survivor:** `cardmem/placeline.rs` (152, `LARP_PLACE_MOVE`) — revisiting large read-only
-shadows that fell back to system memory, on a 64 MiB/frame budget. No counterpart here.
-**Cache:** NONE. **Risk:** med (moves resources). **Effort:** M.
+### V-22 · VRAM placement and residency — **live again, both halves**
+The legality point stands (ours calls `SetResidencyPriority` on committed resources and heaps
+only — `residency.rs:24`, sites at `dlssfg.rs:861`, `heaps.rs:260`, five in `host.rs`,
+`mvfg.rs:293`, test at `:329`), so there is no crash to copy. **That says nothing about
+whether our priority choices are the fast ones.** Their "8 GB VRAM shield" is a placement
+*policy*: cold-residency tuning that keeps the card from swapping what the frame reads.
+**Do:**
+1. take `cardmem/placeline.rs` (152, `LARP_PLACE_MOVE`) — revisits large read-only shadows
+   that fell back to system memory on a 64 MiB/frame budget; no counterpart here, and
+   a shadow that lives in system memory is a bus trip per read;
+2. A/B our `residency.rs` tiers against theirs on an 8 GB card with
+   `--stream-budget 2000`: same drive, read `heap_events`, the F9 VRAM rows and the stall
+   count, and keep the policy that drives fewer page-ins. `LARP_RESIDENCY_PRIORITY=0` is
+   already the knob for the bottom of the range;
+3. if we lose, the fix is their tier assignment, not our call sites.
+**Cache:** NONE. **Risk:** med (moving resources costs time too). **Effort:** M.
 
 ### V-23 · NVIDIA driver shader-compiler throttling
 - **Them:** `LARP_THROTTLE_NV_COMPILER`, `LARP_NV_COMPILER_PRIO`, and **ToolHelp32
@@ -423,8 +459,13 @@ Two facts from that material stay on the record because they are evidence, not f
 | 5 | **V-17**, then V-18 | the shadow-journal and descriptor pair, on one profile |
 | 6 | V-23, V-24 | compiler throttling and build A/B |
 | 7 | **V-14** → V-15 → V-16 | the deferred-list machinery, staged, after the pacer merge |
-| — | V-21, V-22 | closed by the dry run; V-21 leaves one log-reading question |
+| 8 | **V-21**, **V-22**, V-06 | the three measurement packages: queue balance, residency policy, budget-saturation cost — each answered with a profile, then landed or closed on the number |
+
+Standing rule for this branch, learned the hard way in revision 2: **no item is closed by
+reading our own code.** A grep that finds our version of their mechanism tells us where the
+port lands, not whether ours is faster. An item closes only on a measurement off this branch
+against `main`, or on a profile that shows the cost is not there.
 
 One commit per item, one independent switch per item, so a bisect on this branch attributes a
-frame or a picture to a single change. Any item that cannot name the number it moved is
-parked, not merged forward.
+frame or a picture to a single change. An item that cannot name the number it moved stays
+behind its switch, off by default, and is reported as unproven rather than dropped.
