@@ -170,15 +170,22 @@ const NAMES: [&str; 5] = ["off", "crisp", "max", "raw", "auto"];
 /// `LARP_RT_ULTRA`: 0 off, 1 crisp, 2 max, 3 raw (or rr), 4 auto.
 fn mode() -> u32 {
     static MODE: OnceLock<u32> = OnceLock::new();
+    // On by default in this fork at 2.0's own default, `crisp`: a 2-pass
+    // reflection denoiser, neither the console's smear nor raw speckle. Not
+    // `auto`, because with DLSS Ray Reconstruction running - which it is here
+    // by default - `auto` resolves to `raw`, and rickestrickster's own notes
+    // say the title's reflection denoisers cannot be taken out at the game's
+    // ray budget without visible noise. `off` is one setting away.
     *MODE.get_or_init(|| match std::env::var("LARP_RT_ULTRA").as_deref().map(str::trim) {
         Ok("crisp") => 1,
         Ok("max") => 2,
         Ok("raw" | "rr") => 3,
         Ok("auto") => 4,
-        Ok("" | "off" | "0") | Err(_) => 0,
+        Ok("off" | "0") => 0,
+        Err(_) => 1,
         Ok(other) => {
-            tracing::warn!("LARP_RT_ULTRA={other}: none of off, crisp, raw, max, auto; off");
-            0
+            tracing::warn!("LARP_RT_ULTRA={other}: none of off, crisp, raw, max, auto; crisp");
+            1
         }
     })
 }
