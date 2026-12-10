@@ -49,7 +49,7 @@ pub(crate) const FEATURES: &[Feature] = &[
     Feature {
         name: DEFER_LISTS,
         default: "off",
-        what: "list calls (draws, dispatches, and the vertex/index buffer binds, whose arguments are copied at the call) are written down for six workers of ours to translate",
+        what: "draws, dispatches and the per-mesh state binds go onto a per-list stream for six workers of ours to translate; every argument is a value or copied at the call",
     },
     Feature {
         name: LAZY_PIPELINES,
