@@ -35,6 +35,7 @@ stays a warning on the paper that ships.
 | **V-11 (half)** display and system kept awake while the title runs | `6fbd60b8` | none — the claim is made where the player's window is made; the other half of `#96`/`#121` (exit when the window dies) is not in |
 | **V-17 turned into** the write-watch answer sized by the reported step | `8bde9a88` | none — same arithmetic either way, one retry if the report misleads; `C::Watches`/`C::WatchUs` show it |
 | **V-24** `[profile.harvest]`, `lto = "fat"`, `codegen-units = 1` | `8ed9c210` | build with `--profile harvest` and run that binary; `x86-64-v3` is deliberately not in it |
+| **V-16 (first half)** the fed heap bridges small announcements at the measured width, and `LARP_HEAP_GAP` | `5fbe6e49` | `LARP_HEAP_GAP=512` (the old width) or `0` (no bridging) vs unset; `preparing`'s copy records are the number |
 
 Both are `Cache: NONE`, `cargo test -p larp-hle -p larp-gpu` green (378 + 594), diagnostics
 build clean, **not yet run in game** — which is what the A/B against `main` is for.
@@ -324,19 +325,26 @@ skippable work is bounded by what was asked, not by the copy — see the item ab
 Their `LARP_DIRTY_4K` mask memo is the same problem from the other end: pick one, and
 only after the profile.)
 
-### V-18 · `descriptor::setnames` — named placed-view records
-- **Them:** 229 lns: a compact record = ring slot + epoch, a slot reusable after 300 idle
-  frames, stale records resolve to no view, shapes recurring across frames get permanent
-  numbers (`LARP_VIEW_SHAPES`, `LARP_VIEW_SHAPES_FRAMES`, `LARP_VIEW_STRIPES`).
-- **Us, verified compatible:** their file imports `super::{KIND_SHIFT, PLACED,
-  PLACED_ADDRESS_BITS, View}` and our `descriptor/stage.rs:133` uses the same
-  `KIND_SHIFT`/`PLACED`/`Record`/`View` vocabulary — same descriptor model, so this is one of
-  the few files that would drop in nearly as written. Everything else in their descriptor
-  family is already ours in another form (`LARP_BYTE_VIEWS`, `LARP_FAST_HEAP_TABLES`,
-  `LARP_DESCRIPTOR_STRIPES`, `LARP_OPT_COPY_BATCH`, `LARP_OPT_LIST_REUSE`,
-  `LARP_OPT_SKIP_UNTOUCHED_LISTS`, `LARP_ROOT_CONSTANTS_FIRST`, `LARP_OWNERLESS_VIEWS`).
+### V-18 · `descriptor::setnames` — the *temporary* half of a table we already keep
+- **Them:** 229 lns: a lock-free ring of placed-view records, slot + epoch, a slot reusable
+  after 300 idle frames, a reader suspended across a recycle caught by re-checking the epoch,
+  and one reserved shape number (`FRAMED_SHAPE = SHAPES - 1`) marking a record named by the
+  ring (`LARP_VIEW_SHAPES`).
+- **Us, found in the dry run:** the *permanent* half is already ours. `descriptor.rs:539-569`
+  is "view of placed memory: its address and the number of its shape", with "the shapes by
+  number, in pages made as the numbers reach them… a record's shape is read with no lock".
+  Their file imports `super::{KIND_SHIFT, PLACED, PLACED_ADDRESS_BITS, View}`, which is this
+  tree's vocabulary, so the ring would bolt onto the table we have rather than replace it.
+  Which is also why it is not a drop-in: it is a second lifetime policy (idle-frame reuse,
+  epoch recycling) over the same records, and a record that resolves to a stale slot is a
+  wrong resource bound to a draw — the exact class `#5538`/`#5561` were about.
+- **Gate, not a guess:** land it only behind a profile that shows placed-view *creation*
+  (not resolution — resolution is already lock-free here) costing real frame time: the
+  counters to read are the descriptor make path's own (`descriptor/host.rs`, `make_from`)
+  and `C::RecordCalls`/`C::RecordNs`. If making the views is not on the frame's critical
+  path, the ring buys an epoch bug and nothing else.
 - **Cache:** PARTIAL/FULL (placed-view shapes feed blob naming). **Risk:** med-high.
-- **Effort:** M. Do it after V-17, on the same profile.
+  **Effort:** M.
 
 ### V-19 · Lock-free / zero-syscall sweeps
 - **Them:** lock-free `HostHeap::make_from`, `resource::hosted`, `WAITING_LEN`,
