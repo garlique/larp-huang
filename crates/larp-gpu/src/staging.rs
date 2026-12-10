@@ -200,18 +200,121 @@ impl Staging {
         }
     }
 
-    /// Takes spare arenas no upload has used for a while. Keep the current
-    /// arena ready for the next cut. The caller drops the returned buffers
-    /// outside its lock.
+    /// Takes spare arenas no upload has used for a while, down to what
+    /// [`keep_bytes`] says is worth holding: the rest stay committed, ready
+    /// for the next load's cuts. Keeps the current arena ready whatever the
+    /// budget. The caller drops the returned buffers outside its lock.
     pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<ID3D12Resource> {
-        let mut released = Vec::new();
+        let mut idle: Vec<(u64, usize)> = Vec::new();
         for (i, slot) in self.arenas.iter_mut().enumerate() {
-            if Some(i) != self.current && slot.as_mut().is_some_and(|a| a.usage.expired(finished, now)) {
-                released.push(slot.take().unwrap().buffer);
+            if Some(i) == self.current {
+                continue;
             }
+            // (An arena that has never gone idle is stamped 0 here: `expired`
+            // only says true for one with a stamp, so this is the oldest of the
+            // idle rather than a missing key.)
+            if slot.as_mut().is_some_and(|a| a.usage.expired(finished, now)) {
+                idle.push((slot.as_ref().unwrap().usage.idle_since.unwrap_or(0), i));
+            }
+        }
+        let keep = idle_to_release(&idle, keep_bytes(), ARENA);
+        let mut released = Vec::new();
+        for (_, i) in &idle {
+            if keep.contains(i) {
+                continue;
+            }
+            if let Some(arena) = self.arenas[*i].take() {
+                released.push(arena.buffer);
+            }
+        }
+        if !idle.is_empty() && !keep.is_empty() {
+            tracing::debug!(
+                kept = keep.len(),
+                released = released.len(),
+                "upload staging: idle arenas kept committed for the next load (LARP_ARENA_KEEP)"
+            );
         }
         released
     }
+}
+
+/// Idle upload arenas this user of the staging holds back instead of freeing,
+/// in bytes (`LARP_ARENA_KEEP`, MiB; `0` frees every idle arena, which is what
+/// this did before the number existed).
+///
+/// An idle arena is 16 MiB of upload memory that took a
+/// `CreateCommittedResource`, a mapping and a name to make. The load that
+/// needs it needs it in a burst - thousands of uploads one after another - so
+/// the choice at every `trim` is between holding memory the frame is not using
+/// and paying that making cost again in the middle of the next burst, which is
+/// what a drive into new territory is. `0` is the A/B.
+fn keep_bytes() -> u64 {
+    static KEEP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *KEEP.get_or_init(|| {
+        let bytes = parse_keep(std::env::var("LARP_ARENA_KEEP").ok().as_deref());
+        tracing::info!(
+            mib = bytes >> 20,
+            "upload staging: idle arenas up to this much stay committed between loads (LARP_ARENA_KEEP=0 frees them)"
+        );
+        bytes
+    })
+}
+
+/// `LARP_ARENA_KEEP` as read from `value`, in MiB: unset is [`KEEP_DEFAULT_MIB`],
+/// the off words free every idle arena, a number is taken in whole arenas (an
+/// arena is the unit that is made and freed, so a budget that is not a multiple
+/// of one holds one arena fewer than it names), and anything unreadable is the
+/// default with a line.
+fn parse_keep(value: Option<&str>) -> u64 {
+    const KEEP_DEFAULT_MIB: u64 = 256;
+    const MIB: u64 = 1 << 20;
+    let Some(raw) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return KEEP_DEFAULT_MIB * MIB;
+    };
+    if raw.eq_ignore_ascii_case("off") || raw.eq_ignore_ascii_case("no") || raw.eq_ignore_ascii_case("false") || raw == "0" {
+        return 0;
+    }
+    match raw.parse::<u64>() {
+        // (Rounded down to whole arenas: a budget of 100 MiB holds six 16 MiB
+        // arenas, not six-and-a-bit.)
+        Ok(mib) => (mib * MIB / ARENA * ARENA).min(MAX_KEEP),
+        Err(_) => {
+            tracing::warn!(
+                keep = raw,
+                "LARP_ARENA_KEEP: not a MiB count, 0 or off; holding the default"
+            );
+            KEEP_DEFAULT_MIB * MIB
+        }
+    }
+}
+
+/// The most one user of the staging may hold back: a gigabyte of upload memory
+/// per user is already more than any load asks for between bursts, and a
+/// mistyped number should not turn idle memory into a leak.
+const MAX_KEEP: u64 = 8 << 30;
+
+/// Which of `idle` (each `(the frame it went idle, its arena)`) this staging
+/// keeps, given a `budget` of bytes for arenas of `arena_bytes`: the most
+/// recently idle first, until the budget is out, because the arena that was
+/// used last is the one the next cut most likely wants.
+fn idle_to_release(idle: &[(u64, usize)], budget: u64, arena_bytes: u64) -> Vec<usize> {
+    if budget == 0 || idle.is_empty() {
+        return Vec::new();
+    }
+    let mut by_age: Vec<(u64, usize)> = idle.to_vec();
+    // (Most recently idle first; an arena with no stamp went idle before any
+    // that has one, which is what its `unwrap_or(0)` already says.)
+    by_age.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    by_age
+        .into_iter()
+        .scan(0u64, |held, (_, i)| {
+            if *held + arena_bytes > budget {
+                return None;
+            }
+            *held += arena_bytes;
+            Some(i)
+        })
+        .collect()
 }
 
 /// Upload memory a [`Staging::cut`] wants made: an arena, or a buffer of
@@ -250,6 +353,49 @@ pub(crate) struct Made {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The hold-back budget is the whole of the new behaviour, so it is the
+    /// thing pinned: nothing held when the switch says free them, the most
+    /// recently idle held first, a budget that does not fill an arena holds one
+    /// fewer, and a big enough budget holds all of them.
+    #[test]
+    fn idle_arenas_are_held_back_most_recent_first() {
+        let idle = [(700u64, 0usize), (900, 1), (800, 2)];
+        assert!(idle_to_release(&idle, 0, ARENA).is_empty(), "LARP_ARENA_KEEP=0 frees them all");
+        assert_eq!(idle_to_release(&idle, ARENA, ARENA), vec![1], "one arena of budget goes to the newest");
+        assert_eq!(
+            idle_to_release(&idle, 2 * ARENA, ARENA),
+            vec![1, 2],
+            "two go to the two newest, whatever the order they were listed in"
+        );
+        let mut all = idle_to_release(&idle, 16 * ARENA, ARENA);
+        all.sort_unstable();
+        assert_eq!(all, vec![0, 1, 2], "a budget bigger than the idle holds every one");
+        assert_eq!(
+            idle_to_release(&idle, ARENA * 2 - 1, ARENA).len(),
+            1,
+            "a budget a hair short of two arenas holds one"
+        );
+        assert!(idle_to_release(&[], 8 * ARENA, ARENA).is_empty(), "nothing idle, nothing held");
+    }
+
+    /// MiB in, whole arenas out: the unit made and freed is the arena, so a
+    /// budget between two arena sizes holds the smaller number, and the off
+    /// words mean off.
+    #[test]
+    fn the_hold_back_is_a_mib_count_taken_in_whole_arenas() {
+        assert_eq!(parse_keep(None), 256 << 20, "unset");
+        assert_eq!(parse_keep(Some("")), 256 << 20, "empty is as unset");
+        assert_eq!(parse_keep(Some("0")), 0);
+        assert_eq!(parse_keep(Some(" off ")), 0);
+        assert_eq!(parse_keep(Some("no")), 0);
+        assert_eq!(parse_keep(Some("64")), 64 << 20, "a plain MiB count");
+        assert_eq!(parse_keep(Some("7")), 0, "under one arena holds none: the arena is the unit");
+        assert_eq!(parse_keep(Some("30")), ARENA, "thirty MiB holds the one whole arena in it");
+        assert_eq!(parse_keep(Some("32")), 2 * ARENA, "and at two arenas exactly, two");
+        assert_eq!(parse_keep(Some("99999999")), MAX_KEEP, "a number that large is not a leak");
+        assert_eq!(parse_keep(Some("plenty")), 256 << 20, "a word that is not one reads as the default");
+    }
 
     #[test]
     fn a_spare_waits_for_every_piece_and_its_last_submission() {
