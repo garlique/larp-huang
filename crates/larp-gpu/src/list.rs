@@ -267,6 +267,12 @@ impl List {
                 combiners,
             } => state.set_shading_rate(list, base_rate, combiners),
             crate::list::thin::Call::QuadMask { mask } => state.set_quad_mask(mask),
+            crate::list::thin::Call::RootView {
+                compute,
+                slot,
+                address,
+                size,
+            } => state.set_view(compute, slot, address, size),
             crate::list::thin::Call::VertexBuffers { start, count, ref views } => {
                 if views.is_empty() && count > 0 {
                     state.clear_vertex_buffers(start, count);
@@ -2498,12 +2504,34 @@ mod state {
         let _zone = larp_tracy::zone_fine!("list: root view");
         #[cfg(feature = "diagnostics")]
         crate::writers::view(true, slot, address, false);
+        if crate::list::defer(
+            this,
+            crate::list::thin::Call::RootView {
+                compute: true,
+                slot,
+                address,
+                size: 0,
+            },
+        ) {
+            return;
+        }
         with_state(this, |_, s| s.set_view(true, slot, address, 0));
     }
     pub(super) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
         #[cfg(feature = "diagnostics")]
         crate::writers::view(false, slot, address, false);
+        if crate::list::defer(
+            this,
+            crate::list::thin::Call::RootView {
+                compute: false,
+                slot,
+                address,
+                size: 0,
+            },
+        ) {
+            return;
+        }
         with_state(this, |_, s| s.set_view(false, slot, address, 0));
     }
     /// The size the engine's setter stored for a root view bound now on
@@ -2526,22 +2554,74 @@ mod state {
     /// for a shader resource view (`crate::rootsize`).
     pub(super) extern "system" fn compute_srv(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
+        // (Read now, not at the replay: the size the engine's setter stored
+        // belongs to this bind, and a later bind may have overwritten it.)
         let size = root_size(true, false, slot, address);
+        if crate::list::defer(
+            this,
+            crate::list::thin::Call::RootView {
+                compute: true,
+                slot,
+                address,
+                size,
+            },
+        ) {
+            return;
+        }
         with_state(this, |_, s| s.set_view(true, slot, address, size));
     }
     pub(super) extern "system" fn graphics_srv(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
+        // (Read now, not at the replay: the size the engine's setter stored
+        // belongs to this bind, and a later bind may have overwritten it.)
         let size = root_size(false, false, slot, address);
+        if crate::list::defer(
+            this,
+            crate::list::thin::Call::RootView {
+                compute: false,
+                slot,
+                address,
+                size,
+            },
+        ) {
+            return;
+        }
         with_state(this, |_, s| s.set_view(false, slot, address, size));
     }
     pub(super) extern "system" fn compute_uav(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
+        // (Read now, not at the replay: the size the engine's setter stored
+        // belongs to this bind, and a later bind may have overwritten it.)
         let size = root_size(true, true, slot, address);
+        if crate::list::defer(
+            this,
+            crate::list::thin::Call::RootView {
+                compute: true,
+                slot,
+                address,
+                size,
+            },
+        ) {
+            return;
+        }
         with_state(this, |_, s| s.set_view(true, slot, address, size));
     }
     pub(super) extern "system" fn graphics_uav(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
+        // (Read now, not at the replay: the size the engine's setter stored
+        // belongs to this bind, and a later bind may have overwritten it.)
         let size = root_size(false, true, slot, address);
+        if crate::list::defer(
+            this,
+            crate::list::thin::Call::RootView {
+                compute: false,
+                slot,
+                address,
+                size,
+            },
+        ) {
+            return;
+        }
         with_state(this, |_, s| s.set_view(false, slot, address, size));
     }
     pub(super) extern "system" fn index_buffer(this: This, view: *const IndexView) {

@@ -135,6 +135,16 @@ pub(crate) enum Call {
     },
     /// The title's quad sample mask.
     QuadMask { mask: u64 },
+    /// A root constant buffer, shader resource or unordered access view bind: the
+    /// slot, the address the title named, and the size the engine's own setter had
+    /// stored for it - read at the bind, as the inline path reads it, because it is
+    /// the title's binding moment that decides it and not the draw that uses it.
+    RootView {
+        compute: bool,
+        slot: u32,
+        address: u64,
+        size: u64,
+    },
 }
 
 /// Whether list calls are written down at all.
@@ -488,6 +498,18 @@ mod tests {
                 combiners: None,
             },
             Call::QuadMask { mask: 0xffff_ffff_ffff_ffff },
+            Call::RootView {
+                compute: false,
+                slot: 1,
+                address: 0x8000,
+                size: 256,
+            },
+            Call::RootView {
+                compute: true,
+                slot: 0,
+                address: 0,
+                size: 0,
+            },
         ];
         for call in &calls {
             assert!(stream.record(call.clone()), "recorded");
