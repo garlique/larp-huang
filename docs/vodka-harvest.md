@@ -57,13 +57,13 @@ any feeling of running short of room is not a measurement of this environment, i
 leftover prior from training. Practical rule: **start the whole port, finish it, test
 it, commit it.** Do not ship a "safe subset" to save budget, do not close a queue item
 as too big, and do not hand back to ask whether to continue - the answer is here:
-continue. The gate has not changed: 31 suites green, `--features diagnostics` clean,
+continue. The gate has not changed: 32 suites green, `--features diagnostics` clean,
 `cargo build --release -p larp` links, and every feature behind a switch the A/B can
 flip, with `LARP_VODKA=1` flipping all of them at once.
 
 ### Commands that matter here
 ```
-cargo test --workspace --offline                      # the gate; 31 suites
+cargo test --workspace --offline                      # the gate; 32 suites
 cargo test -p larp-gpu --lib --offline <filter>       # one family, fast
 cargo check --workspace --offline --features diagnostics
 cargo build --release -p larp --offline               # ~40 s warm
@@ -84,6 +84,12 @@ worse than useless here - kick the job, do other work, read the log.
   page on Windows.** That destroyed non-ASCII text in `docs/environment-variables.md`
   once (fixed in `b1d5519c`). Always pass the encoding and write with the file's own
   newline, detected from the bytes (`b'\r\n' in raw`), not from the decoded text.
+- **The encoding rule below was written, and then broken again by `081f8977`**, which
+  rewrote five of `watch.rs`'s comment arrows as `â†’`. A rule a person has to remember
+  is not a guard: `crates/larp-gpu/tests/sources_encoding.rs` now walks the workspace's
+  `src` trees for the signature characters of a console-code-page misdecode, and walks
+  the `text eol=lf` sources for a carriage return, so the next time it happens the gate
+  says so instead of a later script failing to decode the file.
 - **Never put a backtick in a `git commit -m` string** - bash runs command
   substitution inside double quotes. Use `git commit -F -` with a heredoc.
 - **A `#[cfg(test)]` module inside a nested module does not see the parent's `use
@@ -195,7 +201,7 @@ tree, not against their changelog:
 | `#57` keep custom `LARP_*` env overrides in launcher config | Launcher-only |
 
 ## Successes so far, including the ones that were failures
-Everything below is committed and green against `cargo test --workspace` (31 suites),
+Everything below is committed and green against `cargo test --workspace` (32 suites),
 and every behaviour change is either off by default or on by default with a switch that
 turns it back off. `larp harvest` in a built binary prints the sixteen switches with
 what this environment would do about each.
@@ -256,6 +262,11 @@ qualifiers (`shaders/replace/2561af9577c47289.compute.hlsl`, 1,723 here), and th
   could not decode the file; rebuilt from `main`'s bytes plus this branch's own rows
   (`b1d5519c`). Hence the rule above: always pass `encoding='utf-8'`, and take the
   newline from the bytes.
+- **Encoding, twice.** The first time destroyed a documentation file's non-ASCII text;
+  the second, five comment arrows in `watch.rs`, which is what `crates/larp-gpu/tests/
+  sources_encoding.rs` is for. Both were repaired by round-tripping the file through the
+  code page it was misread in (`text.encode('cp1252').decode('utf-8')`) after checking
+  that the file held no non-ASCII character that was meant to be there.
 - **A cache-key hazard, caught the same week.** The same kind of script wrote CRLF into
   `crates/larp-shader/src/emit/bitcode/opt.rs` - a file whose bytes are the
   translator's cache key through `include_str!`. The committed content was fine (git

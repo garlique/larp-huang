@@ -212,7 +212,7 @@ fn ask_watched(
 struct Journal {
     /// Numbers the askings; 0 is "never".
     asked: u64,
-    /// Page number â†’ the asking that last found it written.
+    /// Page number → the asking that last found it written.
     /// and the per-2 MiB chunk marks the cold skip reads
     written: crate::shadow::WrittenPages,
     /// With `LARP_DIRTY_4K` on: per 64 KiB page the asking the kernel last
@@ -760,14 +760,14 @@ struct Guards {
     /// the copy can skip hundreds of MB of failing kernel reads per world frame.
     absent: BTreeSet<usize>,
     /// Other addresses of guarded blocks' bytes, made read-only with them:
-    /// alias block â†’ the guarded blocks whose bytes it shows. The title
+    /// alias block → the guarded blocks whose bytes it shows. The title
     /// maps some physical pages twice and writes them through the other
     /// address (Bink decodes its video planes 0x600000000 below the
     /// textures the GPU samples); guarding only the texture's address saw
     /// none of those writes, and the planes changed only at the hash every
     /// eighth frame (three decode slots shown in turn, two of them stale).
     alias: BTreeMap<usize, BTreeSet<usize>>,
-    /// Guarded block â†’ its alias blocks (the reverse of `alias`).
+    /// Guarded block → its alias blocks (the reverse of `alias`).
     alias_of: BTreeMap<usize, BTreeSet<usize>>,
     /// Blocks found to be view memory by a guarding,
     /// kept until the runtime maps or unmaps them ([`title_memory_remapped`]).
@@ -775,7 +775,7 @@ struct Guards {
     /// When each guarded block was last made read-only, kept only with
     /// [`hot`] on: a write fault soon after makes the block hot.
     guarded_at: BTreeMap<usize, std::time::Instant>,
-    /// Hot blocks â†’ until when they rest unguarded ([`hot`]).
+    /// Hot blocks → until when they rest unguarded ([`hot`]).
     hot: BTreeMap<usize, std::time::Instant>,
 }
 
@@ -1043,7 +1043,7 @@ fn guard_view_locked(g: &mut Guards, first: usize, last: usize) -> Vec<usize> {
     let _zone = larp_tracy::zone_fine!("guards: guard a view");
     let mut written = Vec::new();
     // Nearly all blocks queried per frame (~150,000) are clean: extract only
-    // the missing (dirty) runs in one sequential BTree leaf scan â€” zero heap
+    // the missing (dirty) runs in one sequential BTree leaf scan — zero heap
     // allocation when all blocks are clean, and O(dirty runs) space & work
     // instead of cloning every clean block when a few blocks are dirty.
     let dirty_runs = missing_runs(&g.clean, first, last);
