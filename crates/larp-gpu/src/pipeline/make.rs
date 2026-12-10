@@ -1693,6 +1693,8 @@ fn progress() {
     /// A batch smaller than this after the hold is not shown: a handful
     /// made in play would flash the bar.
     const SHOWN_FROM: u64 = 10;
+    /// How often the hold is said in the log, whatever the overlay does with it.
+    const HOLD_LINE_EVERY: Duration = Duration::from_secs(30);
     let spawned = std::thread::Builder::new().name("larp-pipelines-progress".into()).spawn(|| {
         // What was finished when the batch began, and since when the queue is empty.
         let mut batch_from = FINISHED.load(Ordering::Relaxed);
@@ -1702,6 +1704,12 @@ fn progress() {
         let mut shown: Option<(u64, u64, bool)> = None;
         let mut last_commit_sample = Instant::now();
         let mut commit_warning_active = false;
+        // The last line about the hold, and when this thread started: a hold with
+        // nothing to read is indistinguishable from a hang, and a cold shader cache -
+        // a changed translation key, a cleared cache, a new driver - turns a batch
+        // that finishes in a quarter of a minute into one that runs for ten.
+        let began = Instant::now();
+        let mut last_hold_line = Instant::now();
         loop {
             std::thread::sleep(Duration::from_millis(250));
             // The host's own compile threads, put where this phase of the run
@@ -1734,6 +1742,17 @@ fn progress() {
             let loaded = super::blobs::LOADED.load(Ordering::Relaxed).saturating_sub(batch_loaded_from);
             let loading_cache = loaded > 0 && loaded >= compiled;
             let hold = HOLD.load(Ordering::Relaxed);
+            if hold && last_hold_line.elapsed() >= HOLD_LINE_EVERY {
+                last_hold_line = Instant::now();
+                tracing::info!(
+                    made,
+                    waiting,
+                    loaded,
+                    compiled,
+                    s = began.elapsed().as_secs(),
+                    "pipelines: the title stands at its menu, held, while these are made"
+                );
+            }
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
@@ -1785,8 +1804,14 @@ fn progress() {
                 empty_since = None;
             }
             if (hold || of >= SHOWN_FROM) && shown != Some((made, of, loading_cache)) {
+                let first = shown.is_none();
                 shown = Some((made, of, loading_cache));
                 crate::overlay::show_at_top(progress_panel(made, of, loading_cache));
+                if first {
+                    // (Once, not per redraw: whether the layer was ever asked for the
+                    // panel is the first question when a run shows no panel at all.)
+                    tracing::info!(made, of, loading_cache, "pipelines: the progress panel is asked to show");
+                }
             }
         }
     });

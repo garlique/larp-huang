@@ -188,6 +188,11 @@ fn put(place: Place, panel: Panel) {
 fn put_content(place: Place, panel: Content) {
     let slot = &SLOTS[place as usize];
     let number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
+    if !slot.shown.load(Ordering::Acquire) {
+        // (Once per showing, not once per redraw: the progress panel is put again
+        // whenever its count moves.)
+        tracing::debug!(place = place as u8, number, "overlay: a panel is asked to show");
+    }
     *slot.panel.lock().unwrap_or_else(|e| e.into_inner()) = Some((number, panel));
     let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
     slot.shown.store(true, Ordering::Release);
@@ -970,13 +975,54 @@ mod copy {
         width: u32,
         height: u32,
     ) -> Option<Vec<ID3D12Resource>> {
-        let texel = texel(format)?;
+        let texel = match texel(format) {
+            Some(t) => t,
+            None => {
+                // (A panel that shows and is never copied is invisible and silent, and
+                // an unknown back-buffer layout is one of the two ways that happens.
+                // Said once per format, because a present runs sixty times a second.)
+                unknown_format(format.0);
+                return None;
+            }
+        };
         let buffers: Vec<ID3D12Resource> = PLACES
             .iter()
             .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
-            .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place))
+            .filter_map(|&place| {
+                let drawn = record_one(host, list, back, format, texel, width, height, place);
+                painted(place, drawn.is_some(), format.0, width, height);
+                drawn
+            })
             .collect();
         (!buffers.is_empty()).then_some(buffers)
+    }
+
+    /// The panels' whole absence has two other causes besides nobody asking for them:
+    /// a back-buffer layout [`texel`] does not know, and a place whose copy is refused
+    /// every present. Both are said once each, at WARN, because a run that shows no
+    /// panel has nothing else in its log to say why - which is how a missing progress
+    /// panel became an afternoon of guessing.
+    fn unknown_format(format: i32) {
+        static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 {
+            tracing::warn!(format, "overlay: no panel can be copied into a back buffer of this format");
+        }
+    }
+
+    /// Each place's first copy attempt, and the first refusal: which panel was asked
+    /// for, and what the back buffer was when it was refused.
+    fn painted(place: Place, ok: bool, format: i32, width: u32, height: u32) {
+        static SAID: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+        let said = &SAID[place as usize];
+        let n = said.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if (ok && n == 0) || (!ok && n < 3) {
+            let what = ["the middle", "the corner", "the top"][place as usize];
+            if ok {
+                tracing::info!(place = what, format, width, height, "overlay: the panel here was copied into the back buffer");
+            } else {
+                tracing::warn!(place = what, format, width, height, "overlay: the panel here shows and was not copied");
+            }
+        }
     }
 
     /// [`record`] for the panel at `place`.
