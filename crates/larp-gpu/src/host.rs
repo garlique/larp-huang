@@ -11354,6 +11354,11 @@ impl Host {
         self.sweep(late);
         crate::submitzones::to(crate::submitzones::Place::Lock);
         let active = enter_submit_guard();
+        // (Under the submission lock, before anything of this submission is planned:
+        // moving a copy into the card's memory replaces it in the tables, and no
+        // flight may be planned against one copy and run against another.
+        // `crate::cardmem::placeline`.)
+        crate::cardmem::placeline::mover();
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]

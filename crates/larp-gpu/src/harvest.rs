@@ -22,6 +22,7 @@ pub(crate) const THIN_THREADS: &str = "LARP_THIN_THREADS";
 pub(crate) const USES_MRU: &str = "LARP_USES_MRU";
 pub(crate) const TEX_BLOCK_MB: &str = "LARP_TEX_BLOCK_MB";
 pub(crate) const BLOB_QUEUE_GATE: &str = "LARP_BLOB_QUEUE_GATE";
+pub(crate) const PLACE_MOVE: &str = "LARP_PLACE_MOVE";
 pub(crate) const LAZY_PIPELINES: &str = "LARP_LAZY_PIPELINES";
 pub(crate) const WAIT_PIPELINES: &str = "LARP_WAIT_PIPELINES";
 pub(crate) const DEFER_LISTS: &str = "LARP_DEFER_LISTS";
@@ -63,6 +64,11 @@ pub(crate) const FEATURES: &[Feature] = &[
         name: WAIT_PIPELINES,
         default: "off",
         what: "waits for every pipeline being made even on a build whose watchdog cannot be fed",
+    },
+    Feature {
+        name: PLACE_MOVE,
+        default: "on",
+        what: "a large read-only copy that was refused the card at the moment it was made is offered to the card again, once a frame, when something has read it",
     },
     Feature {
         name: BLOB_QUEUE_GATE,

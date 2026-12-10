@@ -46,6 +46,8 @@ use std::time::{Duration, Instant};
 
 use crate::hostmem::Pool;
 
+pub(crate) mod placeline;
+
 /// What may be done with a pool's memory when the use nears the target
 /// (module comment), in the order it is done.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -253,7 +255,7 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
+    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= copies_cap(f.budget);
     if may {
         PLACED_SINCE.fetch_add(bytes, Relaxed);
     }
@@ -270,6 +272,22 @@ pub(crate) fn tight_budget() -> bool {
         Some(&tight) => tight,
         None => figures().is_some_and(|f| *TIGHT.get_or_init(|| f.budget < SHARE_UNDER)),
     }
+}
+
+/// What the copies placed in the card's memory may bring the card's use up to:
+/// four fifths of the budget. The fifth is the title's own textures and targets,
+/// which arrive later than the copies made as the world loads.
+fn copies_cap(budget: u64) -> u64 {
+    budget / 10 * 8
+}
+
+/// What is left under that cap for copies: the cap, less the use the system
+/// reports, less what this frame has been allowed to place since the last look.
+/// Everything the card has, when there are no figures to go by - which is what
+/// [`may_place`] treats as unlimited too.
+pub(crate) fn placement_room() -> u64 {
+    let Some(f) = figures() else { return u64::MAX };
+    copies_cap(f.budget).saturating_sub(f.used + PLACED_SINCE.load(Relaxed))
 }
 
 /// Whether the host copies of the title's alias pool share memory as the

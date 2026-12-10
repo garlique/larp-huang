@@ -266,6 +266,11 @@ pub(crate) struct Shadow {
     /// page of it fresh saw (0: never verified). Read with the cold skip on
     /// (`cold_skip`), and the reason a refresh can pass a chunk over.
     verified: Mutex<Vec<u64>>,
+    /// Whether this copy is worth offering to the card again, and for which frame
+    /// (`crate::cardmem::placeline`): a copy the card refused when it was made may
+    /// find room later, and only a use that reads it says the card would want it
+    /// closer.
+    pub(crate) place: crate::cardmem::placeline::Mark,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
@@ -2204,6 +2209,10 @@ impl Shadow {
     /// use of it while a write lock on it is open (a lock may open between
     /// two uses).
     pub(crate) fn used_by(self: &Arc<Self>, list: &HostList, address: u64, len: u64, ask: crate::askwhy::Ask) {
+        // (Which kind of use this is decides whether the card would want these
+        // bytes closer: a copy or a fill moving them in does not say so.
+        // `crate::cardmem::placeline`.)
+        self.place.asked(ask.who());
         self.used_again();
         if let Some(object) = &self.uploaded
             && object.lock_open()
@@ -2231,6 +2240,10 @@ impl Shadow {
     /// and keeps the copy alive until the list is reset. `ask`: who asks,
     /// and what the title declared (diagnostics, `crate::askwhy`).
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64, ask: crate::askwhy::Ask) {
+        // (Which kind of use this is decides whether the card would want these
+        // bytes closer: a copy or a fill moving them in does not say so.
+        // `crate::cardmem::placeline`.)
+        self.place.asked(ask.who());
         let _zone = larp_tracy::zone_fine!("mirror: refresh asked");
         // The layer's card buffer: only held.
         if self.owned {
@@ -2309,6 +2322,10 @@ impl Shadow {
     /// by the engine's size (`crate::rootsize`). Keeps the copy alive until
     /// the list is reset.
     pub(crate) fn refresh_exact(self: &Arc<Self>, list: &HostList, address: u64, len: u64, ask: crate::askwhy::Ask) {
+        // (Which kind of use this is decides whether the card would want these
+        // bytes closer: a copy or a fill moving them in does not say so.
+        // `crate::cardmem::placeline`.)
+        self.place.asked(ask.who());
         let _zone = larp_tracy::zone_fine!("mirror: exact refresh asked");
         if self.owned {
             self.owned_use(list, address, len, ask);
@@ -2342,6 +2359,7 @@ impl Shadow {
             len,
             copied: Mutex::new(vec![0; pages as usize]),
             verified: Mutex::new(Vec::new()),
+            place: crate::cardmem::placeline::Mark::new(),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
             flights: Mutex::default(),
@@ -2627,6 +2645,10 @@ impl Shadow {
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     #[track_caller]
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        // (The copy is no longer a one-way mirror of title memory: whatever it
+        // holds of the shader's writes is held nowhere else, and replacing the copy
+        // would lose it. `crate::cardmem::placeline`.)
+        self.place.wrote();
         let _zone = larp_tracy::zone_fine!("mirror: shader writes declared");
         // The fed heap: what shaders write stays in its card buffer, and
         // nothing comes back (the title's CPU reads none of it). The list
@@ -5124,6 +5146,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             if let Some(old) = old {
                 crate::host::retire(old);
             }
+            crate::cardmem::placeline::note(&copy);
             note_small(&copy);
             return Some(copy);
         }
@@ -5217,7 +5240,14 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
     if card.is_none() && size < CARD_LEAST {
         SMALL[0].fetch_add(1, Ordering::Relaxed);
     }
+    let spilled = card.is_none();
     shadow.card = card;
+    // (A copy big enough to want the card, made in the PC's memory because the
+    // budget said no at this moment: the budget moves, and this is the copy worth
+    // asking again once something has read it.)
+    if spilled && size >= CARD_LEAST {
+        shadow.place.spilled();
+    }
     Some(shadow)
 }
 
@@ -5419,11 +5449,82 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
     shadow.mapped = is_mapped;
+    // (Unmapped in the card's memory, and big enough to want it: watched, though
+    // the move itself does not take windows - see `cardmem::placeline`.)
+    if !is_mapped && len >= CARD_LEAST {
+        shadow.place.spilled();
+    }
     let shadow = Arc::new(shadow);
     note(&shadow);
+    crate::cardmem::placeline::note(&shadow);
     map.insert((start, len), shadow.clone());
     crate::descriptor::stage::changed(start, start + len);
     Some(shadow)
+}
+
+/// Moves a copy the card refused at the time into the card's memory, under the
+/// placement line this frame has left for it ([`crate::cardmem::placement_room`],
+/// budgeted by the caller).
+///
+/// A new copy is made the way any copy is made - and `card_for` asks the card for
+/// room, which is the whole point of asking again - and only when the new copy
+/// really did get card memory is the old one replaced: a second copy in the PC's
+/// memory would be twice the memory for nothing. The replacement goes into the
+/// table under the same key, the views of the range are marked changed, and the old
+/// copy is retired as any copy handed over is. The bytes the title wrote in the
+/// meantime are not carried over: the new copy starts as an empty one, and the next
+/// refresh of any range of it takes the bytes as they are, which is what an
+/// unread-by-anybody copy of a range it never refreshes would have missed - and no
+/// range is unread: the caller moves only copies whose bytes something has read.
+pub(crate) fn place_move(copy: &Arc<Shadow>, bytes: u64, frame: u64) -> bool {
+    let (start, len) = copy.span();
+    let size = len.next_multiple_of(1 << 16);
+    // (The room the caller set aside for this copy, checked the same way it was
+    // rounded.)
+    if size > bytes {
+        return false;
+    }
+    // (Only a copy of title memory is movable at all. A copy of the GPU's own
+    // memory - a buffer object's upload, a taken buffer, the fed heap, a readback,
+    // a piece - holds its bytes on the card's side and was never a mirror of
+    // anything: replacing it would empty it, and no refresh would put them back.
+    // None of them is ever marked spilled, so this is the same fact stated where
+    // it cannot be broken by a change to who gets marked.)
+    if copy.owned || copy.taken || copy.fed || copy.pieces || copy.uploaded.is_some() || copy.readback.is_some() {
+        return false;
+    }
+    let Some(made) = mirrored(start, len) else { return false };
+    if made.card.is_none() {
+        // (Still no room on the card: keep the copy we have rather than hold two in
+        // the PC's memory.)
+        drop(made);
+        return false;
+    }
+    let replacement = Arc::new(made);
+    let mut map = buffers_mut();
+    let Some(entry) = map
+        .range_mut((start, 0)..=(start, usize::MAX))
+        .map(|(_, entry)| entry)
+        .find(|entry| entry.shadow.as_ref().is_some_and(|shadow| Arc::ptr_eq(shadow, copy)))
+    else {
+        return false;
+    };
+    if !copy.place.recent(frame) {
+        // (Nobody has read it for the card since the caller looked: leave the copy
+        // that is already there, and its bytes, alone.)
+        return false;
+    }
+    let old = entry.shadow.replace(replacement.clone()).expect("a copy matched to its entry");
+    crate::descriptor::stage::changed(start, entry.end);
+    drop(map);
+    // (Registered with the carded copies the same way a new copy is: it has
+    // card memory now, and the dirty-card sweep is what merges into it.)
+    note_carded_in(&CARDED, &replacement);
+    // (The old copy is out of the running, and whatever holds it may go: the bytes
+    // it was given to the card by are the new copy's to take.)
+    old.place.promoted();
+    crate::host::retire(old);
+    true
 }
 
 /// For device-removed reports: the copy of title memory whose host range
