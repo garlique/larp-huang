@@ -198,8 +198,7 @@ fn compile_threads() -> Option<Vec<u32>> {
     // SAFETY: opened by us, above.
     unsafe { CloseHandle(snapshot) };
 
-    let compiler = module_range(DRIVER_MODULES[0]);
-    let driver = module_range(DRIVER_MODULES[1]);
+    let [compiler, driver] = module_ranges();
     let mut found = Vec::new();
     let mut starts: Vec<(usize, u32)> = Vec::new();
     for id in mine {
@@ -235,6 +234,50 @@ fn compile_threads() -> Option<Vec<u32>> {
     found.sort_unstable();
     found.dedup();
     Some(found)
+}
+
+/// Where the two modules the compile threads start in are mapped, asked for at most
+/// once each: a found range is kept for the rest of the run, because `GetModuleHandleW`
+/// and `K32GetModuleInformation` take the loader lock - and the shader and driver work
+/// this module exists to rank is exactly what holds it. An unfound one is asked for
+/// again, because the driver loads its compiler late: that is the only way this costs
+/// the loader lock more than twice in a run.
+fn module_ranges() -> [Option<(usize, usize)>; 2] {
+    static CACHE: std::sync::Mutex<[Option<(usize, usize)>; 2]> = std::sync::Mutex::new([None, None]);
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    for (slot, name) in cache.iter_mut().zip(DRIVER_MODULES) {
+        if slot.is_none() {
+            *slot = module_range(name);
+        }
+    }
+    *cache
+}
+
+/// Starts, once, the thread that runs [`sweep`].
+///
+/// Its own thread, and not the pipeline progress thread's: the sweep asks Windows
+/// where every thread of this process started, and that query takes the loader lock.
+/// Run from the thread that holds the title at its menu and asks for the progress
+/// panel, one such wait stopped a load from ever ending and took the panel with it.
+pub(crate) fn start() {
+    if !asked_for() {
+        return;
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let spawned = std::thread::Builder::new()
+            .name("larp-nvcompiler".into())
+            .spawn(|| loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                sweep(crate::pipeline::holding_input());
+            });
+        if let Err(e) = spawned {
+            tracing::warn!(
+                error = %e,
+                "driver compile threads: no thread to put them where the phase wants them (LARP_THROTTLE_NV_COMPILER)"
+            );
+        }
+    });
 }
 
 /// Whether the host says this thread is one of D3D12's background compile

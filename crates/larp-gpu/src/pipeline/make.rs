@@ -1690,6 +1690,13 @@ fn finished() {
 /// the batch since the queue was last empty (while the title is held, and
 /// later for a batch of [`SHOWN_FROM`] or more), and that ends the hold.
 fn progress() {
+    // The driver's and D3D12's own compile threads, put where the run's phase wants
+    // them, on a thread of their own. Not on this one: this thread holds the title at
+    // its menu and asks for the progress panel, and the sweep has to ask Windows where
+    // every thread of this process started - a query that takes the loader lock, which
+    // the shader and driver work down the page holds. Called from here, a sweep that
+    // waits on the loader stopped the hold from ever ending and took the panel with it.
+    crate::nvcompiler::start();
     /// A batch smaller than this after the hold is not shown: a handful
     /// made in play would flash the bar.
     const SHOWN_FROM: u64 = 10;
@@ -1716,17 +1723,12 @@ fn progress() {
         let mut last_state_line = Instant::now();
         loop {
             std::thread::sleep(Duration::from_millis(250));
-            // The host's own compile threads, put where this phase of the run
-            // wants them (they are the work during a hold and a stranger's in
-            // play). It repeats itself at most every five seconds, so a tick that
-            // changes nothing costs a load.
-            crate::nvcompiler::sweep(holding_input());
             if (keep_graphics_pipelines() || keep_drawn_pipelines_enabled() || throttle_asked())
                 && last_commit_sample.elapsed() >= COMMIT_SAMPLE_INTERVAL
             {
                 last_commit_sample = Instant::now();
                 if let Some(commit) = SystemCommit::sample() {
-                    note_throttled(commit.headroom());
+                    note_throttled(commit.headroom(), commit.limit);
                     if keep_graphics_pipelines() {
                         let low = commit.headroom() < LOW_COMMIT_HEADROOM_BYTES;
                         if low && !commit_warning_active {
@@ -2250,10 +2252,33 @@ fn parse_throttle(value: Option<&str>) -> bool {
 }
 
 /// Whether the headroom Windows reports is too little for another compile to be
-/// worth starting: the same floor [`keep_graphics_pipelines`] warns at, used here
-/// as a brake rather than a warning.
-fn throttled_by(headroom: u64) -> bool {
-    headroom < LOW_COMMIT_HEADROOM_BYTES
+/// worth starting.
+///
+/// Not a fixed number. A machine that runs this title at 130 to 150 GiB of committed
+/// memory sits at a couple of GiB of headroom *all day*, and a floor of
+/// [`LOW_COMMIT_HEADROOM_BYTES`] - eight, which is what this used - declares such a
+/// machine out of memory from its first frame and stops every compile forever: the
+/// batch never drains, the first screen never ends. So the floor is a sixty-fourth of
+/// what the machine can commit, clamped to at least 1 GiB (below that a driver compile
+/// is genuinely the thing that kills the run) and at most the old eight.
+fn throttled_by(headroom: u64, limit: u64) -> bool {
+    headroom < throttle_floor(limit)
+}
+
+/// The floor [`throttled_by`] compares the headroom to, for a machine that can commit
+/// `limit` bytes.
+fn throttle_floor(limit: u64) -> u64 {
+    (limit / 64).clamp(1 << 30, LOW_COMMIT_HEADROOM_BYTES)
+}
+
+/// Whether lane `i` may take the next pipeline. While the brake is on, only lane 0
+/// may: every lane waiting is what this used to be, and on a machine that lives under
+/// the floor for a whole run that is not a brake but a full stop with no timeout to
+/// end it - the title sits at its first screen forever, which reads as a hang. One
+/// lane going is still the bound on what the memory is asked for, and a load that
+/// finishes.
+fn lane_may_compile(i: usize, throttled: bool) -> bool {
+    !throttled || i == 0
 }
 
 /// Set while the PC is short of headroom; read by every worker before it takes
@@ -2272,8 +2297,8 @@ const THROTTLE_PAUSE: Duration = Duration::from_millis(250);
 /// Records what the commit sample says, and says once each way when the brake
 /// goes on and off: a load that takes longer than usual should be able to say
 /// why it did.
-fn note_throttled(headroom: u64) {
-    let low = throttled_by(headroom);
+fn note_throttled(headroom: u64, limit: u64) {
+    let low = throttled_by(headroom, limit);
     let was = THROTTLED.swap(low, Ordering::Relaxed);
     if was == low {
         return;
@@ -2282,8 +2307,9 @@ fn note_throttled(headroom: u64) {
     match low {
         true => tracing::info!(
             headroom_mib = headroom >> 20,
-            floor_mib = LOW_COMMIT_HEADROOM_BYTES >> 20,
-            "host pipeline workers: the PC is short of commit headroom, compiles wait (LARP_PIPELINE_THROTTLE=0 makes them go on)"
+            limit_mib = limit >> 20,
+            floor_mib = throttle_floor(limit) >> 20,
+            "host pipeline workers: the PC is short of commit headroom for its size, all but one worker waits (LARP_PIPELINE_THROTTLE=0 makes them go on)"
         ),
         false => tracing::info!(
             headroom_mib = headroom >> 20,
@@ -2325,10 +2351,15 @@ fn workers() -> bool {
                             WORKERS.fetch_sub(1, Ordering::Relaxed);
                             return;
                         }
-                        // Short of commit headroom: another compile is the thing
-                        // that turns a slow load into a dead run, so this one
-                        // waits for the memory instead of taking it ([`THROTTLED`]).
-                        if throttle_asked() && THROTTLED.load(Ordering::Relaxed) {
+                        // Short of commit headroom for the machine's size: all but
+                        // one lane wait. Every lane waiting is what this used to do,
+                        // and on a PC whose headroom sits under the floor for the
+                        // whole run that is not a brake but a full stop - the batch
+                        // never drains, the title never leaves its first screen, and
+                        // there is no timeout that ends it. One compile at a time is
+                        // still the bound the memory is being asked for, and it is a
+                        // load that finishes.
+                        if throttle_asked() && !lane_may_compile(i, THROTTLED.load(Ordering::Relaxed)) {
                             PAUSED.fetch_add(1, Ordering::Relaxed);
                             std::thread::sleep(THROTTLE_PAUSE);
                             continue;
@@ -2872,9 +2903,45 @@ mod tests {
         assert!(!parse_throttle(Some("0")));
         assert!(!parse_throttle(Some("OFF")));
         assert!(!parse_throttle(Some("no")));
-        assert!(throttled_by(LOW_COMMIT_HEADROOM_BYTES - 1), "one byte under the floor brakes");
-        assert!(!throttled_by(LOW_COMMIT_HEADROOM_BYTES), "at the floor it does not");
-        assert!(!throttled_by(u64::MAX), "a PC with room compiles");
+        assert!(throttled_by(throttle_floor(64 << 30) - 1, 64 << 30), "one byte under the floor brakes");
+        assert!(!throttled_by(throttle_floor(64 << 30), 64 << 30), "at the floor it does not");
+        assert!(!throttled_by(u64::MAX, 64 << 30), "a PC with room compiles");
+    }
+
+    /// The floor is the machine's own commit limit, not a fixed number: a PC that
+    /// runs this title at 130 to 150 GiB of committed memory lives at a couple of
+    /// GiB of headroom for the whole run, and an absolute 8 GiB floor declared such
+    /// a machine out of memory from its first frame - every worker parked, the batch
+    /// never draining, the title never leaving its first screen. Clamped at both
+    /// ends: at least 1 GiB (below that a driver compile really is the thing that
+    /// kills a run), at most the old 8.
+    #[test]
+    fn the_commit_brake_is_measured_against_the_machine_that_runs_it() {
+        let gib = 1 << 30;
+        // The machine that broke: a 142 GiB commit limit, ~3 GiB of headroom all day.
+        let big = 142 * gib;
+        assert_eq!(throttle_floor(big), 142 * gib / 64, "a sixty-fourth of what it can commit");
+        assert!(!throttled_by(3 * gib, big), "3 GiB of headroom on a 142 GiB machine compiles");
+        // A small PC keeps a real floor: one sixty-fourth of 20 GiB is 320 MiB, and
+        // that is too little to stop at.
+        let small = 20 * gib;
+        assert_eq!(throttle_floor(small), gib, "and never below a gigabyte");
+        assert!(throttled_by(512 * gib / 1024, small), "half a gigabyte on a 20 GiB machine waits");
+        // A server-sized commit limit does not lift the ceiling to someone else's
+        // memory: the old eight gib still bounds it.
+        let server = 4096 * gib;
+        assert_eq!(throttle_floor(server), LOW_COMMIT_HEADROOM_BYTES, "and never above the eight");
+        assert!(throttled_by(4 * gib, server), "4 GiB on a server-sized limit waits");
+    }
+
+    /// Under the brake one lane still compiles, and it is always the same one: a
+    /// batch that never drains is not a slow load but a hung run, and the switch
+    /// taking the brake away has to let every lane back.
+    #[test]
+    fn one_lane_always_compiles_under_the_brake() {
+        assert!(lane_may_compile(0, false) && lane_may_compile(5, false), "no brake: every lane");
+        assert!(lane_may_compile(0, true), "brake: lane 0 goes on");
+        assert!(!lane_may_compile(1, true) && !lane_may_compile(7, true), "brake: the rest wait");
     }
 
     use super::*;
