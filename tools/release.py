@@ -378,7 +378,7 @@ def main():
         "Commits since the base",
     ]
     lines += [f"  {l}" for l in log]
-    lines += ["", "Fork defaults that differ from upstream (both opt-out, both in the docs)"]
+    lines += ["", "Fork defaults that differ from upstream (each opt-out, each in the docs)"]
     lines += ["  " + one for one in FORK_DEFAULTS]
     bin_ = vendor_root(args)
     if bin_ and owned_addons(bin_):
