@@ -52,6 +52,141 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
+pub(crate) mod cold_skip;
+
+pub(crate) use cold_skip::Written as WrittenPages;
+
+/// Chunks' pages walked and pages passed over, since the last report: the pair
+/// that says whether the cold skip is saving walks on this machine. Counted where
+/// counting is reported - the copies line - and nowhere else.
+#[cfg(feature = "diagnostics")]
+static COLD_SKIP: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }, const { std::sync::atomic::AtomicU64::new(0) }];
+
+/// The cold skip's counters, taken and reset for one report line.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn cold_skip_since_line() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (COLD_SKIP[0].swap(0, Relaxed), COLD_SKIP[1].swap(0, Relaxed))
+}
+
+/// What one refresh's walk decided: the byte ranges to copy, the pages it walked
+/// and the pages it passed over because a chunk's journal mark had not moved
+/// (`cold_skip`), and - in diagnostics builds - why each page was copied.
+pub(crate) struct StalePlan {
+    runs: Vec<(usize, usize)>,
+    #[cfg(feature = "diagnostics")]
+    why: Vec<(usize, usize, bool)>,
+    walked: usize,
+    passed: usize,
+}
+
+/// Adds `[a, b)` to `runs`, joined onto the last one when they meet: two stale
+/// pages either side of a passed-over stretch of nothing become one copy.
+fn push_contiguous_run(runs: &mut Vec<(usize, usize)>, a: usize, b: usize) {
+    if a >= b {
+        return;
+    }
+    if let Some(last) = runs.last_mut()
+        && a <= last.1
+    {
+        last.1 = last.1.max(b);
+    } else {
+        runs.push((a, b));
+    }
+}
+
+/// Which pages of `[from, to)` of a copy of `len` bytes at `start` hold something
+/// the copy does not (`copied`: what it took each page at, 0 never; `written`: the
+/// journal's notes for the range, in page order; `now`: this asking), as the byte
+/// ranges to copy.
+///
+/// With `marks` (the journal's per-chunk marks) and `verified` (this copy's memory
+/// of the marks it last walked clean), a chunk whose mark has not moved is passed
+/// over whole instead of walked page by page; a chunk is only ever believed after a
+/// walk that covered all of it lying in the copy and left every page fresh.
+#[allow(clippy::too_many_arguments)]
+fn plan_stale_spans(
+    start: usize,
+    len: usize,
+    copied: &mut [u64],
+    verified: Option<&mut Vec<u64>>,
+    from: usize,
+    to: usize,
+    now: u64,
+    written: &[(usize, u64)],
+    marks: Option<&[(usize, u64)]>,
+) -> StalePlan {
+    let base = start / PAGE;
+    let end = start + len;
+    let pages = base..base + copied.len();
+    let mut chunks = marks
+        .zip(verified)
+        .map(|(marks, verified)| cold_skip::Chunks::new(verified, pages.clone(), marks));
+    let mut writes = written.iter().peekable();
+    let (mut runs, mut run): (Vec<(usize, usize)>, Option<usize>) = (Vec::new(), None);
+    #[cfg(feature = "diagnostics")]
+    let mut why: Vec<(usize, usize, bool)> = Vec::new();
+    let (mut walked, mut passed) = (0usize, 0usize);
+    let last = (to - 1) / PAGE;
+    for span in cold_skip::spans(from / PAGE, last) {
+        if chunks.as_ref().is_some_and(|c| c.unchanged(&span)) {
+            if let Some(first) = run.take() {
+                push_contiguous_run(&mut runs, (first * PAGE).max(from), (span.start * PAGE).min(to));
+            }
+            passed += span.len();
+            continue;
+        }
+        walked += span.len();
+        let mut all_fresh = true;
+        for page in span.clone() {
+            while writes.peek().is_some_and(|w| w.0 < page) {
+                writes.next();
+            }
+            let write = match writes.peek() {
+                Some(&&(p, w)) if p == page => {
+                    writes.next();
+                    w
+                }
+                _ => 0,
+            };
+            let at = &mut copied[page - base];
+            if *at == 0 || write > *at {
+                #[cfg(feature = "diagnostics")]
+                {
+                    let (x, y) = ((page * PAGE).max(from), ((page + 1) * PAGE).min(to));
+                    why.push((x, y, *at == 0));
+                }
+                // A page only partly in the range is copied in part: it stays
+                // stale for the rest.
+                if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
+                    *at = now;
+                }
+                all_fresh &= cold_skip::fresh(*at, write);
+                run.get_or_insert(page);
+            } else {
+                all_fresh &= cold_skip::fresh(*at, write);
+                if let Some(first) = run.take() {
+                    push_contiguous_run(&mut runs, (first * PAGE).max(from), (page * PAGE).min(to));
+                }
+            }
+        }
+        if let Some(chunks) = chunks.as_mut() {
+            chunks.walked(&span, all_fresh);
+        }
+    }
+    if let Some(first) = run {
+        push_contiguous_run(&mut runs, (first * PAGE).max(from), ((last + 1) * PAGE).min(to));
+    }
+    StalePlan {
+        runs,
+        #[cfg(feature = "diagnostics")]
+        why,
+        walked,
+        passed,
+    }
+}
+
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
     pub(crate) buffer: ID3D12Resource,
@@ -66,6 +201,10 @@ pub(crate) struct Shadow {
     /// Per page of title memory from `start`'s on: the write-watch asking
     /// after which it was last copied (0: never).
     copied: Mutex<Vec<u64>>,
+    /// Per 2 MiB chunk of the copy: the journal's mark the last walk that left every
+    /// page of it fresh saw (0: never verified). Read with the cold skip on
+    /// (`cold_skip`), and the reason a refresh can pass a chunk over.
+    verified: Mutex<Vec<u64>>,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
@@ -284,6 +423,9 @@ thread_local! {
     /// Reusable scratch buffer for `crate::watch::writes_into` so refreshes
     /// do not allocate/free a fresh `Vec<(usize, u64)>` on every range check.
     static WATCH_SCRATCH: std::cell::RefCell<Vec<(usize, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The chunk marks of one refresh's range, kept between them: `(chunk,
+    /// mark)` pairs, ascending, for the cold skip to walk beside the pages.
+    static MARKS_SCRATCH: std::cell::RefCell<Vec<(usize, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Since the last frame line: bytes copied to card sides and the ranges
@@ -2133,6 +2275,7 @@ impl Shadow {
             start,
             len,
             copied: Mutex::new(vec![0; pages as usize]),
+            verified: Mutex::new(Vec::new()),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
             flights: Mutex::default(),
@@ -2890,7 +3033,7 @@ impl Shadow {
             // 4-5 times a frame for "0 pages looked at".
             let Some((now, stale)) = WATCH_SCRATCH.with(|cell| {
                 let mut written = cell.borrow_mut();
-                let now = crate::watch::writes_into(a, e, &mut written)?;
+                let now = crate::watch::writes_into(a, e, &mut written, None)?;
                 let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
                 let stale: Vec<usize> = written
                     .iter()
@@ -3107,7 +3250,7 @@ impl Shadow {
                 let asking = std::time::Instant::now();
                 let copied_opt = WATCH_SCRATCH.with(|cell| {
                     let mut written = cell.borrow_mut();
-                    let now = crate::watch::writes_into(first, last, &mut written)?;
+                    let now = crate::watch::writes_into(first, last, &mut written, None)?;
                     self.watched.store(1, Ordering::Relaxed);
                     #[cfg(feature = "diagnostics")]
                     {
@@ -3200,7 +3343,17 @@ impl Shadow {
             let asking = std::time::Instant::now();
             let copied_opt = WATCH_SCRATCH.with(|cell| {
                 let mut written = cell.borrow_mut();
-                let now = crate::watch::writes_into(from, to, &mut written)?;
+                // (The chunk marks covering the same range, for the walk that
+                // follows: both are the journal's, and they are read together so
+                // a page and its chunk's mark cannot come from two askings.)
+                let skip = cold_skip::mode() != 0;
+                let mut marks = MARKS_SCRATCH.with(|m| std::mem::take(&mut *m.borrow_mut()));
+                let now = crate::watch::writes_into(
+                    from,
+                    to,
+                    &mut written,
+                    skip.then_some(&mut marks),
+                )?;
                 self.watched.store(1, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
                 {
@@ -3209,7 +3362,9 @@ impl Shadow {
                     crate::regions::asked(from, us);
                     crate::askwhy::asked(from, to, us);
                 }
-                Some(self.copy_stale(from, to, now, &written))
+                let copied = self.copy_stale(from, to, now, &written, skip.then_some(&marks));
+                MARKS_SCRATCH.with(|m| *m.borrow_mut() = marks);
+                Some(copied)
             });
             if let Some(copied) = copied_opt {
                 #[cfg(feature = "diagnostics")]
@@ -3237,44 +3392,57 @@ impl Shadow {
     }
 
     /// Copies the pages of `[from, to)` written after their last copy
-    /// (`written`: last writes by page, in page order; `now`: this
-    /// asking), whole pages within the buffer.
-    fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
-        let base = self.start as usize / PAGE;
-        let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let mut writes = written.iter().peekable();
-        let (mut bytes, mut run) = (0, None);
-        let last = (to - 1) / PAGE;
-        for page in from / PAGE..=last {
-            let write = match writes.peek() {
-                Some(&&(p, w)) if p == page => {
-                    writes.next();
-                    w
-                }
-                _ => 0,
-            };
-            let at = &mut copied[page - base];
-            if *at == 0 || write > *at {
-                #[cfg(feature = "diagnostics")]
-                {
-                    let (x, y) = ((page * PAGE).max(from), ((page + 1) * PAGE).min(to));
-                    crate::regions::why(x, y, if *at == 0 { crate::regions::Why::First } else { crate::regions::Why::Written });
-                    crate::askwhy::said(y - x);
-                }
-                // A page only partly in the range is copied in part: it
-                // stays stale for the rest.
-                let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-                if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
-                    *at = now;
-                }
-                run.get_or_insert(page);
-            } else if let Some(first) = run.take() {
-                bytes += self.copy((first * PAGE).max(from), (page * PAGE).min(to));
-            }
+    /// (`written`: last writes by page, in page order; `now`: this asking;
+    /// `marks`: the journal's per-chunk marks covering them, when the cold skip
+    /// is on), whole pages within the buffer.
+    ///
+    /// The decision is [`plan_stale_spans`], apart from the copy: with marks it
+    /// passes over a chunk whose journal mark has not moved since a walk left the
+    /// copy's pages of it fresh, which is what a big copy that many submissions
+    /// refresh spends its walks on - mostly pages nothing wrote in.
+    fn copy_stale(
+        &self,
+        from: usize,
+        to: usize,
+        now: u64,
+        written: &[(usize, u64)],
+        marks: Option<&[(usize, u64)]>,
+    ) -> usize {
+        let plan = {
+            let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+            let mut verified = marks
+                .is_some()
+                .then(|| self.verified.lock().unwrap_or_else(|e| e.into_inner()));
+            plan_stale_spans(
+                self.start as usize,
+                self.len as usize,
+                &mut copied,
+                verified.as_deref_mut(),
+                from,
+                to,
+                now,
+                written,
+                marks,
+            )
+        };
+        #[cfg(feature = "diagnostics")]
+        for (x, y, first_copy) in plan.why {
+            crate::regions::why(
+                x,
+                y,
+                if first_copy { crate::regions::Why::First } else { crate::regions::Why::Written },
+            );
+            crate::askwhy::said(y - x);
         }
-        // Cut to the range: next to it shaders may be writing the copy.
-        if let Some(first) = run {
-            bytes += self.copy((first * PAGE).max(from), ((last + 1) * PAGE).min(to));
+        let mut bytes = 0;
+        for (a, b) in plan.runs {
+            bytes += self.copy(a, b);
+        }
+        #[cfg(feature = "diagnostics")]
+        if marks.is_some() {
+            use std::sync::atomic::Ordering::Relaxed;
+            COLD_SKIP[0].fetch_add(plan.walked as u64, Relaxed);
+            COLD_SKIP[1].fetch_add(plan.passed as u64, Relaxed);
         }
         bytes
     }
@@ -5213,6 +5381,99 @@ pub(crate) fn near(va: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The cold skip may pass a chunk over, but it may never hide a page the copy
+    /// does not hold: the walk, the belief, and the note that takes the belief back
+    /// - in the absolute page numbers the copier itself works in.
+    #[test]
+    fn a_passed_over_chunk_never_hides_a_page_the_copy_does_not_hold() {
+        let page = super::PAGE;
+        let chunk = super::cold_skip::CHUNK_PAGES;
+        // A copy of two whole chunks, at a page number that is not a multiple of
+        // one: the mark's chunk is the *absolute* chunk, and a copy that begins
+        // mid-chunk has a first chunk that is only partly its own.
+        let start = 0x1_0000_0000usize + page * 3;
+        let pages = chunk * 2;
+        let base = start / page;
+        let mut copied = vec![0u64; pages];
+        let mut verified: Vec<u64> = Vec::new();
+        let mut marks: Vec<(usize, u64)> = Vec::new();
+        let mut written: Vec<(usize, u64)> = Vec::new();
+        let plan = |copied: &mut Vec<u64>,
+                    verified: &mut Vec<u64>,
+                    now: u64,
+                    written: &[(usize, u64)],
+                    marks: Option<&[(usize, u64)]>| {
+            let p = super::plan_stale_spans(
+                start,
+                pages * page,
+                copied,
+                marks.map(|_| verified),
+                start,
+                start + pages * page,
+                now,
+                written,
+                marks,
+            );
+            (
+                p.runs.iter().map(|(a, b)| (a - start, b - a)).collect::<Vec<_>>(),
+                p.walked,
+                p.passed,
+            )
+        };
+
+        // (1) The first refresh: every page is new, so all of the copy's own
+        // pages are copied, and each chunk believed against its mark (0) at 1.)
+        let (runs, walked, passed) = plan(&mut copied, &mut verified, 1, &written, Some(&marks));
+        assert_eq!(runs, vec![(0, pages * page)], "one run over the whole copy");
+        assert_eq!((walked, passed), (pages, 0), "every page walked, none passed");
+        assert_eq!(verified, vec![1, 1, 1], "every chunk the copy touches believed");
+
+        // (2) Nothing noted since: all of it is passed over, and nothing copied.)
+        let (runs, walked, passed) = plan(&mut copied, &mut verified, 2, &written, Some(&marks));
+        assert!(runs.is_empty(), "nothing to copy");
+        assert_eq!((walked, passed), (0, pages), "nothing walked, everything passed");
+
+        // (3) A note lands in the middle chunk: it is walked again, its one stale
+        // page copied, and the chunks either side are still passed over.)
+        let stale = base + chunk + 3;
+        marks.push((stale / chunk, 7));
+        written.push((stale, 7));
+        let (runs, walked, passed) = plan(&mut copied, &mut verified, 8, &written, Some(&marks));
+        assert_eq!(
+            runs,
+            vec![((stale - base) * page, page)],
+            "only the page the note speaks for: walked={walked} passed={passed} verified={verified:?} marks={marks:?} took={}",
+            copied[stale - base]
+        );
+        assert_eq!((walked, passed), (chunk, pages - chunk), "the marked chunk walked, the rest passed");
+
+        // (4) The same note, no newer mark: nothing is stale, and the walked chunk
+        // is believed again from that walk.)
+        let (runs, walked, passed) = plan(&mut copied, &mut verified, 9, &written, Some(&marks));
+        assert!(runs.is_empty(), "the copy took it at 8");
+        assert_eq!((walked, passed), (0, pages), "every chunk believed again");
+
+        // (5) That same state with the skip off - no marks, no beliefs: the whole
+        // range is walked page by page and reaches the same answer, which is the
+        // claim that the skip changes the cost and not the result.)
+        let mut plain = copied.clone();
+        let (runs, walked, passed) = plan(&mut plain, &mut Vec::new(), 10, &written, None);
+        assert!(runs.is_empty(), "nothing stale, found by walking it all");
+        assert_eq!((walked, passed), (pages, 0), "the whole range walked");
+
+        // (6) And a note in a chunk the copy only touches at its far end still
+        // takes that chunk's belief away: the belief is per chunk, not per page.)
+        verified = vec![1, 1, 1];
+        let late = base + pages - 1;
+        let mut marks2 = marks.clone();
+        marks2.push((late / chunk, 20));
+        let mut written2 = written.clone();
+        written2.push((late, 20));
+        let (runs, walked, passed) = plan(&mut copied, &mut verified, 21, &written2, Some(&marks2));
+        assert_eq!(runs, vec![((late - base) * page, page)], "the last page of the last chunk");
+        assert!(walked > 0 && passed + walked == pages, "one chunk walked, the rest passed");
+    }
 
     #[test]
     fn snapshot_pool_caps_at_kept_and_rejects_oversized_single_buffers() {

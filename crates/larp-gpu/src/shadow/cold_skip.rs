@@ -23,12 +23,7 @@ pub(crate) const CHUNK_PAGES: usize = 32;
 /// every other chunk so one run shows both sides of the rule in one frame line.
 pub(crate) fn mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| match crate::harvest::switch("LARP_COLD_SKIP", 1) {
-        0 => 0,
-        // (Only the literal `alt` alternates: any other word is a plain on.)
-        _ if crate::harvest::word("LARP_COLD_SKIP") == Some("alt".to_string()) => 2,
-        _ => 1,
-    })
+    *MODE.get_or_init(|| crate::harvest::level("LARP_COLD_SKIP", 1))
 }
 
 /// Whether a page taken at asking `taken` (0: never) holds its last write, found
@@ -149,7 +144,7 @@ pub(crate) struct Chunks<'a> {
     marks: &'a [(usize, u64)],
 }
 
-impl Chunks<'_> {
+impl<'a> Chunks<'a> {
     /// A cursor over `pages` of the copy, holding `verified` (one slot per chunk
     /// of that range) against the journal's `marks` (chunk, mark, ascending).
     pub(crate) fn new(
@@ -246,13 +241,19 @@ mod tests {
         written.note(1, 10, true);
         written.note(CHUNK_PAGES + 4, 11, true);
         assert_eq!(written.marked(), vec![0, 1], "one mark per chunk touched");
+        // (A mark is the count of notes at the moment that chunk was written into:
+        // the first chunk's is 1, the second's is 2. What a reader compares is
+        // whether the number moved, so any monotone stand would do - and this one
+        // never needs a pass over the pages to compute.)
         let mut first = Vec::new();
         let mut noted = Vec::new();
         written.extend_noted(0, CHUNK_PAGES, Some(&mut first), &mut noted);
-        assert_eq!(first, vec![(0, 2)], "the asked range brings its own chunk's mark");
+        assert_eq!(first, vec![(0, 1)], "the asked range brings its own chunk's mark");
         assert_eq!(noted, vec![(1, 10)]);
         let mut none = Vec::new();
-        written.extend_noted(0, 1, Some(&mut none), &mut Vec::new());
+        // (Chunk 6 has no notes at all: a range inside it asks the journal for a
+        // mark and gets nothing, which is what makes a copy of it walk every time.)
+        written.extend_noted(6 * CHUNK_PAGES, 6 * CHUNK_PAGES + 1, Some(&mut none), &mut Vec::new());
         assert!(none.is_empty(), "a range whose chunk was never noted carries no mark");
     }
 
@@ -299,26 +300,34 @@ mod tests {
         }
     }
 
-    /// A copy that does not cover a whole chunk never believes it: the walk saw
-    /// some of its pages and the rest is a stranger's.
+    /// Belief is for the copy's own slice of a chunk, and only once a walk has
+    /// covered all of that slice: an ask that touched part of it says nothing about
+    /// the pages the copy holds and the walk did not see.
     #[test]
-    fn a_copy_that_covers_part_of_a_chunk_never_verifies_it() {
-        let pages = 4..(4 + CHUNK_PAGES / 2);
-        let mut verified = Vec::new();
+    fn a_chunk_is_believed_only_after_a_walk_that_covered_all_of_it_the_copy_holds() {
         let marks: Vec<(usize, u64)> = Vec::new();
+        // A copy that starts and ends mid-chunk: its slice of chunk 0 is 4..32, of
+        // chunk 1 the whole 32, of chunk 2 64..68.
+        let pages = 4..(64 + 4);
+        let mut verified = Vec::new();
         {
             let mut chunks = Chunks::new(&mut verified, pages.clone(), &marks);
-            chunks.walked(&(4..4 + CHUNK_PAGES / 2), true);
-            assert!(chunks.unchanged(&(4..4 + CHUNK_PAGES / 2)) == false, "a partial walk proves nothing");
-            assert!(verified.iter().all(|&v| v == 0), "and stores nothing");
-        }
-        // A copy that covers the middle chunk of three, exactly, does verify it.
-        let pages = CHUNK_PAGES..CHUNK_PAGES * 2;
-        {
-            let mut chunks = Chunks::new(&mut verified, pages.clone(), &marks);
-            assert_eq!(chunks.verified.len(), 1, "one slot for one chunk of the copy");
-            chunks.walked(&(CHUNK_PAGES..CHUNK_PAGES * 2), true);
-            assert!(chunks.unchanged(&(CHUNK_PAGES..CHUNK_PAGES * 2)), "covered and fresh: believed");
+            assert_eq!(chunks.verified.len(), 3, "one slot per chunk the copy touches");
+            // A walk over part of the copy's slice of chunk 0 proves nothing about
+            // the rest of it, so no part of the chunk is believed yet.
+            chunks.walked(&(4..14), true);
+            assert!(!chunks.unchanged(&(4..14)), "a partial walk of the slice proves nothing");
+            // Covering the whole slice - 4..32, all of chunk 0 the copy holds -
+            // is what earns the belief, and it covers every ask inside it after.
+            chunks.walked(&(4..32), true);
+            assert!(chunks.unchanged(&(4..14)), "the chunk is believed as a whole");
+            assert!(chunks.unchanged(&(20..32)), "for any ask inside it");
+            // The middle chunk, walked exactly: believed.
+            chunks.walked(&(32..64), true);
+            assert!(chunks.unchanged(&(32..64)));
+            // And a chunk whose walk found a stale page in it is never believed.
+            chunks.walked(&(64..68), false);
+            assert!(!chunks.unchanged(&(64..68)), "a stale page in it means no belief");
         }
     }
 }

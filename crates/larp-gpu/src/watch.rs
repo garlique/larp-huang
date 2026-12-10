@@ -104,8 +104,9 @@ fn ask_watched(
 struct Journal {
     /// Numbers the askings; 0 is "never".
     asked: u64,
-    /// Page number → the asking that last found it written.
-    written: BTreeMap<usize, u64>,
+    /// Page number â†’ the asking that last found it written.
+    /// and the per-2 MiB chunk marks the cold skip reads
+    written: crate::shadow::WrittenPages,
     /// Room for the kernel's answer.
     found: Vec<usize>,
     /// Page ranges asked ahead for a submission's refreshes ([`ask_ahead`])
@@ -121,7 +122,7 @@ struct Journal {
 
 static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
     asked: 0,
-    written: BTreeMap::new(),
+    written: crate::shadow::WrittenPages::new(),
     found: Vec::new(),
     ahead: Vec::new(),
     ahead_asked: 0,
@@ -512,9 +513,15 @@ fn asked_any_in(j: &Journal, first: usize, last: usize, mut pred: impl FnMut(usi
 }
 
 #[inline]
-fn writes_ahead_into(j: &Journal, first: usize, last: usize, out: &mut Vec<(usize, u64)>) -> Option<u64> {
+fn writes_ahead_into(
+    j: &Journal,
+    first: usize,
+    last: usize,
+    out: &mut Vec<(usize, u64)>,
+    marks: Option<&mut Vec<(usize, u64)>>,
+) -> Option<u64> {
     if ahead_covers(&j.ahead, first, last) {
-        out.extend(j.written.range(first..last).map(|(&p, &w)| (p, w)));
+        j.written.extend_noted(first, last, marks, out);
         Some(j.ahead_asked)
     } else {
         None
@@ -540,7 +547,16 @@ pub(crate) fn asked_any(
 /// which is higher than any in the list but those the kernel just reported.
 /// `None` if the memory is neither write-watched nor view memory, which is
 /// guarded.
-pub(crate) fn writes_into(start: usize, end: usize, out: &mut Vec<(usize, u64)>) -> Option<u64> {
+/// The pages of `[start, end)` the journal holds notes for, and - when `marks`
+/// is given - the per-2 MiB chunk marks covering them, which is what lets a copy
+/// pass over a chunk nothing has been written into
+/// (`crate::shadow::cold_skip`).
+pub(crate) fn writes_into(
+    start: usize,
+    end: usize,
+    out: &mut Vec<(usize, u64)>,
+    mut marks: Option<&mut Vec<(usize, u64)>>,
+) -> Option<u64> {
     let _zone = larp_tracy::zone_fine!("write watch: writes in a range");
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
@@ -550,14 +566,14 @@ pub(crate) fn writes_into(start: usize, end: usize, out: &mut Vec<(usize, u64)>)
     // refresh threads share the journal without serializing on a mutex.
     {
         let j = journal_read();
-        if let Some(asked) = writes_ahead_into(&j, first, last, out) {
+        if let Some(asked) = writes_ahead_into(&j, first, last, out, marks.as_deref_mut()) {
             return Some(asked);
         }
     }
     let mut j = journal_write();
     let j = &mut *j;
     // Re-check after acquiring the write lock.
-    if let Some(asked) = writes_ahead_into(j, first, last, out) {
+    if let Some(asked) = writes_ahead_into(j, first, last, out, marks.as_deref_mut()) {
         return Some(asked);
     }
     let mut count = 0;
@@ -624,7 +640,7 @@ pub(crate) fn writes_into(start: usize, end: usize, out: &mut Vec<(usize, u64)>)
     for page in guarded {
         written.insert(page, now);
     }
-    out.extend(written.range(first..last).map(|(&p, &w)| (p, w)));
+    written.extend_noted(first, last, marks, out);
     Some(now)
 }
 
@@ -640,14 +656,14 @@ struct Guards {
     /// the copy can skip hundreds of MB of failing kernel reads per world frame.
     absent: BTreeSet<usize>,
     /// Other addresses of guarded blocks' bytes, made read-only with them:
-    /// alias block → the guarded blocks whose bytes it shows. The title
+    /// alias block â†’ the guarded blocks whose bytes it shows. The title
     /// maps some physical pages twice and writes them through the other
     /// address (Bink decodes its video planes 0x600000000 below the
     /// textures the GPU samples); guarding only the texture's address saw
     /// none of those writes, and the planes changed only at the hash every
     /// eighth frame (three decode slots shown in turn, two of them stale).
     alias: BTreeMap<usize, BTreeSet<usize>>,
-    /// Guarded block → its alias blocks (the reverse of `alias`).
+    /// Guarded block â†’ its alias blocks (the reverse of `alias`).
     alias_of: BTreeMap<usize, BTreeSet<usize>>,
     /// Blocks found to be view memory by a guarding,
     /// kept until the runtime maps or unmaps them ([`title_memory_remapped`]).
@@ -655,7 +671,7 @@ struct Guards {
     /// When each guarded block was last made read-only, kept only with
     /// [`hot`] on: a write fault soon after makes the block hot.
     guarded_at: BTreeMap<usize, std::time::Instant>,
-    /// Hot blocks → until when they rest unguarded ([`hot`]).
+    /// Hot blocks â†’ until when they rest unguarded ([`hot`]).
     hot: BTreeMap<usize, std::time::Instant>,
 }
 
@@ -923,7 +939,7 @@ fn guard_view_locked(g: &mut Guards, first: usize, last: usize) -> Vec<usize> {
     let _zone = larp_tracy::zone_fine!("guards: guard a view");
     let mut written = Vec::new();
     // Nearly all blocks queried per frame (~150,000) are clean: extract only
-    // the missing (dirty) runs in one sequential BTree leaf scan — zero heap
+    // the missing (dirty) runs in one sequential BTree leaf scan â€” zero heap
     // allocation when all blocks are clean, and O(dirty runs) space & work
     // instead of cloning every clean block when a few blocks are dirty.
     let dirty_runs = missing_runs(&g.clean, first, last);
@@ -2327,7 +2343,7 @@ mod tests {
         GRANULARITY.store(0, std::sync::atomic::Ordering::Relaxed);
         let mut j = Journal {
             asked: 0,
-            written: BTreeMap::new(),
+            written: crate::shadow::WrittenPages::new(),
             found: Vec::new(),
             ahead: Vec::new(),
             ahead_asked: 0,
@@ -2894,7 +2910,7 @@ mod tests {
     fn asked_any_and_writes_ahead_into_reuse_buffer_and_honor_ahead_bounds() {
         let mut j = Journal {
             asked: 42,
-            written: BTreeMap::new(),
+            written: crate::shadow::WrittenPages::new(),
             found: Vec::new(),
             ahead: vec![(10, 20), (30, 40)],
             ahead_asked: 42,
@@ -2908,7 +2924,7 @@ mod tests {
         let mut out = Vec::with_capacity(16);
         let cap_before = out.capacity();
         assert_eq!(asked_any_in(&j, 5, 15, |_, _| true), None);
-        assert_eq!(writes_ahead_into(&j, 20, 30, &mut out), None);
+        assert_eq!(writes_ahead_into(&j, 20, 30, &mut out, None), None);
         assert!(out.is_empty());
 
         // Covered range checks predicate without allocating.
@@ -2917,10 +2933,16 @@ mod tests {
         assert_eq!(asked_any_in(&j, 16, 20, |_, _| true), Some(false));
 
         // Covered writes fill `out` in order and preserve caller capacity across reuse.
-        assert_eq!(writes_ahead_into(&j, 10, 20, &mut out), Some(42));
+        let mut marks = Vec::new();
+        assert_eq!(writes_ahead_into(&j, 10, 20, &mut out, Some(&mut marks)), Some(42));
+        // (The chunk marks covering that range come out with the pages, in the same
+        // one look at the journal: page 12 and page 15 share a chunk, and the note
+        // at 35 is in another one.)
+        assert_eq!(marks.len(), 1, "one chunk covered, one mark");
+        assert_eq!(marks[0].1, 2, "the chunk's mark is the count of notes when the later one was made");
         assert_eq!(out, vec![(12, 39), (15, 42)]);
         out.clear();
-        assert_eq!(writes_ahead_into(&j, 30, 40, &mut out), Some(42));
+        assert_eq!(writes_ahead_into(&j, 30, 40, &mut out, None), Some(42));
         assert_eq!(out, vec![(35, 41)]);
         assert_eq!(out.capacity(), cap_before);
     }
@@ -2933,7 +2955,7 @@ mod tests {
 
         let mut j = Journal {
             asked: 100,
-            written: BTreeMap::new(),
+            written: crate::shadow::WrittenPages::new(),
             found: Vec::new(),
             ahead: vec![(0, 4096)],
             ahead_asked: 100,
@@ -2987,7 +3009,7 @@ mod tests {
         for i in 0..QUERIES {
             let (first, last) = ranges[i & 63];
             scratch.clear();
-            let _ = writes_ahead_into(black_box(&j), first, last, &mut scratch);
+            let _ = writes_ahead_into(black_box(&j), first, last, &mut scratch, None);
             new_pages += black_box(&scratch).len();
         }
         let new_writes_ms = t3.elapsed().as_secs_f64() * 1000.0;

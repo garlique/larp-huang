@@ -85,6 +85,36 @@ fn asked(name: &str) -> Option<String> {
     std::env::var(name).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
 }
 
+/// A harvested switch that counts: `0` off, `1` on, `2` a feature's own middle
+/// setting (its name, `alt`, is read through [`word`]). Same three opinions as
+/// [`on`]: its own variable, then the master, then the feature's default.
+pub(crate) fn level(name: &str, default: u8) -> u8 {
+    decide_level(asked(name).as_deref(), default, master(), word(name).as_deref())
+}
+
+/// The counting decision, apart from the environment.
+fn decide_level(said: Option<&str>, default: u8, master: bool, lowered: Option<&str>) -> u8 {
+    match said.map(str::trim) {
+        Some(said) if !said.is_empty() => {
+            let said = lowered.unwrap_or(said);
+            match said {
+                "0" | "off" | "no" | "false" => 0,
+                "1" | "on" | "yes" | "true" => 1,
+                "2" => 2,
+                "alt" => 2,
+                other => other.parse::<u8>().unwrap_or(1),
+            }
+        }
+        _ => {
+            if master {
+                1
+            } else {
+                default
+            }
+        }
+    }
+}
+
 /// A harvested variable's own word, lowercased and trimmed (`alt`, `auto-soft`),
 /// `None` when it is unset or empty.
 pub(crate) fn word(name: &str) -> Option<String> {
@@ -118,7 +148,7 @@ static ON_BY_MASTER: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> = std::s
 
 #[cfg(test)]
 mod tests {
-    use super::{MASTER, decide, off_word, on_word};
+    use super::{MASTER, decide, decide_level, off_word, on_word};
 
     /// The master's names, pinned: a run that turns the harvest on with a
     /// variable nobody reads would silently test the old behaviour.
@@ -146,6 +176,22 @@ mod tests {
     }
 
     /// The off words, exactly: a value that is not one of them is on.
+    /// The same three opinions for the switches that count, with the words this
+    /// layer already understands and `alt` as the middle setting it means.
+    #[test]
+    fn a_counting_switch_takes_the_same_three_opinions() {
+        assert_eq!(decide_level(Some("0"), 1, true, Some("0")), 0, "its own off beats the master");
+        assert_eq!(decide_level(Some("off"), 1, true, Some("off")), 0);
+        assert_eq!(decide_level(Some("alt"), 1, false, Some("alt")), 2, "a feature's middle setting");
+        assert_eq!(decide_level(Some("1"), 0, false, Some("1")), 1);
+        assert_eq!(decide_level(None, 1, false, None), 1, "the feature's default stands");
+        assert_eq!(decide_level(None, 0, true, None), 1, "the master turns it on");
+        assert_eq!(decide_level(None, 0, false, None), 0, "nothing asked");
+        assert_eq!(decide_level(Some(""), 0, false, None), 0, "empty is unset");
+        assert_eq!(decide_level(Some("7"), 1, false, Some("7")), 7, "a number is a number");
+        assert_eq!(decide_level(Some("odd"), 0, false, Some("odd")), 1, "a word that is not one is on");
+    }
+
     #[test]
     fn only_the_off_words_turn_a_feature_out() {
         for said in ["0", "off", "no", "false"] {
