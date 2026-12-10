@@ -116,8 +116,10 @@ pub(crate) const FEATURES: &[Feature] = &[
         what: "samplers the title makes carry the render scale's mip bias (auto is NVIDIA's number)",
     },
     Feature {
+        // (`MASTER_EXEMPT`: the master switch leaves this one off, and the listing
+        // says so rather than letting someone find out from a stalled load.)
         name: THROTTLE_NV_COMPILER,
-        default: "off",
+        default: "off, and the master leaves it off",
         what: "the host's own shader-compile threads are put where the run's phase wants them",
     },
     Feature {
@@ -211,6 +213,23 @@ pub(crate) fn master() -> bool {
     })
 }
 
+/// Features the master switch does not raise out of their off.
+///
+/// `LARP_VODKA` is a shorthand for "give me everything this branch took from the other
+/// fork", and for most of them that is the right reading. It is the wrong one for a
+/// feature whose own default is off *because it was measured to hurt*: the module for
+/// the driver's compile-thread priorities says in its own text that the fork it came
+/// from ships it opt-in after measuring multi-second stalls, and the master turning it
+/// on is what stopped a title loading at its first screen on the machine that runs it -
+/// a call that takes the loader lock, made from the thread that feeds the title's hold.
+/// A shorthand must not override a measured off, so it does not raise these.
+pub(crate) const MASTER_EXEMPT: &[&str] = &[THROTTLE_NV_COMPILER];
+
+/// Whether the master may raise `name` out of its own off.
+fn master_raises(name: &str) -> bool {
+    !MASTER_EXEMPT.contains(&name)
+}
+
 /// Whether `name` is on: its own variable if it has one, the master otherwise,
 /// `fallback` if neither has an opinion. A feature the master turned on is noted,
 /// so [`said_features`] can say what a run actually switched on.
@@ -221,7 +240,7 @@ pub(crate) fn on(name: &str, fallback: bool) -> bool {
             tracing::warn!("{name}: {said:?} is not a switch word, read as on; use 1 or 0");
         }
     }
-    let asked = decide(said.as_deref(), fallback, master());
+    let asked = decide(said.as_deref(), fallback, master() && master_raises(name));
     if asked && !fallback && master() {
         let names = ON_BY_MASTER.get_or_init(Default::default);
         let mut names = names.lock().unwrap_or_else(|e| e.into_inner());
@@ -319,7 +338,28 @@ static ON_BY_MASTER: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> = std::s
 
 #[cfg(test)]
 mod tests {
-    use super::{default_on, FEATURES, MASTER, decide, decide_level, off_word, on_word};
+    use super::{
+        DEFER_LISTS, THROTTLE_NV_COMPILER, default_on, decide, decide_level, master_raises, off_word, on_word, FEATURES,
+        MASTER,
+    };
+
+    /// `LARP_VODKA` is shorthand for "everything this branch harvested", and that is
+    /// the wrong reading for a feature that is off *because it was measured to hurt*:
+    /// the master may raise the cautious ones, and must not raise that one. Its own
+    /// variable still decides either way - the exemption is about the shorthand, not
+    /// about anyone who asked for the feature by name.
+    #[test]
+    fn the_master_raises_a_cautionary_off_but_not_a_measured_one() {
+        assert!(master_raises(DEFER_LISTS), "off for caution is the shorthand's to raise");
+        assert!(!master_raises(THROTTLE_NV_COMPILER), "off after measurement is not");
+        let shorthand = true;
+        assert!(decide(None, false, shorthand && master_raises(DEFER_LISTS)), "raised by the master");
+        assert!(!decide(None, false, shorthand && master_raises(THROTTLE_NV_COMPILER)), "left off");
+        assert!(
+            decide(Some("1"), false, false),
+            "asked for by its own name, it comes on whatever the master does"
+        );
+    }
 
     /// The listing is what a person runs an A/B from, so it has to be a table and
     /// not a guess: every feature named once, every feature saying what it does, and
