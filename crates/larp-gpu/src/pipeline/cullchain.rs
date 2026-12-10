@@ -35,11 +35,7 @@ use super::Shader;
 /// Whether the chain is protected: on, unless `LARP_CULL_FIRST` says off.
 pub(crate) fn asked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !std::env::var("LARP_CULL_FIRST")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
-    })
+    *ON.get_or_init(|| crate::harvest::on("LARP_CULL_FIRST", true))
 }
 
 /// The name the title gave the program in `container` (`group:Name_hash`, ending

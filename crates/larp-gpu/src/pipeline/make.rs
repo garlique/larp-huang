@@ -2160,17 +2160,7 @@ fn throttle_asked() -> bool {
 /// otherwise; anything that is not a word is on, with a line, because the default
 /// is the one that does not lose a run.
 fn parse_throttle(value: Option<&str>) -> bool {
-    let Some(raw) = value.map(str::trim).filter(|v| !v.is_empty()) else {
-        return true;
-    };
-    match raw.to_ascii_lowercase().as_str() {
-        "0" | "off" | "false" | "no" => false,
-        "1" | "on" | "true" | "yes" => true,
-        said => {
-            tracing::warn!(said, "LARP_PIPELINE_THROTTLE: not a switch word; throttling the workers anyway");
-            true
-        }
-    }
+    crate::harvest::decide(value, true, crate::harvest::master())
 }
 
 /// Whether the headroom Windows reports is too little for another compile to be
@@ -2788,7 +2778,7 @@ mod tests {
         assert!(parse_throttle(Some("")), "empty is as unset");
         assert!(parse_throttle(Some(" on ")), "the on words, as every switch reads them");
         assert!(parse_throttle(Some("yes")));
-        assert!(parse_throttle(Some("nonsense")), "a value nobody meant keeps the brake");
+        assert!(parse_throttle(Some("nonsense")), "a word nobody meant keeps the brake on");
         assert!(!parse_throttle(Some("0")));
         assert!(!parse_throttle(Some("OFF")));
         assert!(!parse_throttle(Some("no")));

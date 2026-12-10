@@ -46,7 +46,16 @@ pub(crate) enum Mode {
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let mode = parse_mode(std::env::var("LARP_MIP_BIAS").ok().as_deref());
+        let asked = crate::harvest::word("LARP_MIP_BIAS");
+        // (No word of its own and the master on: the guide's number, which is the
+        // setting the fork that wrote this ships.)
+        let mode = match asked.as_deref() {
+            Some(said) => parse_mode(Some(said)),
+            // (No word of its own and the harvest on: the guide's number, which
+            // is the setting the fork that wrote this ships.)
+            None if crate::harvest::master() => Mode::Auto,
+            None => Mode::Off,
+        };
         tracing::info!(
             ?mode,
             "mip bias: the samplers the title makes get this offset while an upscaler is dispatching (LARP_MIP_BIAS)"

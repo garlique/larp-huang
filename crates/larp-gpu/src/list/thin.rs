@@ -76,7 +76,7 @@ pub(crate) enum Call {
 pub(crate) fn deferred() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = parse_defer(std::env::var("LARP_DEFER_LISTS").ok().as_deref());
+        let on = crate::harvest::on("LARP_DEFER_LISTS", false);
         tracing::info!(
             on,
             "list calls: {} written down for our threads to translate (LARP_DEFER_LISTS=1 to defer, 0 for every call inline)",
@@ -91,16 +91,6 @@ pub(crate) fn deferred() -> bool {
 /// what every run of this layer has always done.
 pub(crate) fn up() -> bool {
     super::thin_pool::up()
-}
-
-/// `LARP_DEFER_LISTS` as read from `value`: only `1` and the on words defer, and
-/// everything else - unset, empty, a typo - runs inline, because the inline path
-/// is the one every run of this layer has always taken.
-fn parse_defer(value: Option<&str>) -> bool {
-    matches!(
-        value.map(str::trim).map(|v| v.to_ascii_lowercase()).as_deref(),
-        Some("1") | Some("on") | Some("true") | Some("yes")
-    )
 }
 
 /// How many recorded calls a worker takes at a time: enough that the state lock is
@@ -322,9 +312,15 @@ impl Sequencer {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        parse_defer, Chunk, Sequencer, Stream, Call, CHUNK, backlog_limit,
-    };
+    use super::{Sequencer, Stream, Call, CHUNK, backlog_limit};
+    use crate::harvest::decide;
+
+    /// `LARP_DEFER_LISTS` as the shared reader decides it: unset runs inline,
+    /// which is the behaviour every run of this layer has had, and a word nobody
+    /// meant is on with a warning - as every other switch here reads one.
+    fn parse_defer(value: Option<&str>) -> bool {
+        decide(value, false, false)
+    }
 
     /// A stream that does not hand its calls to the pool: what the protocol
     /// assertions below are about.
@@ -333,7 +329,7 @@ mod tests {
         stream.pooled.store(false, Relaxed);
         stream
     }
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::atomic::Ordering::Relaxed;
     use std::sync::Arc;
 
     /// Nothing is written down unless it is asked for, and the asking is the only
@@ -344,7 +340,7 @@ mod tests {
         assert!(!parse_defer(None), "unset: inline");
         assert!(!parse_defer(Some("")), "empty, as every switch reads it");
         assert!(!parse_defer(Some("0")));
-        assert!(!parse_defer(Some("maybe")), "a value nobody meant keeps the inline path");
+        assert!(parse_defer(Some("maybe")), "a word nobody meant is on, with a warning");
         assert!(parse_defer(Some(" 1 ")), "cmd keeps the space");
         assert!(parse_defer(Some("ON")));
         assert!(parse_defer(Some("yes")));

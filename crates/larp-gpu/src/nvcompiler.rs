@@ -52,7 +52,7 @@ use windows_sys::Win32::System::Threading::{
 /// module's text.
 fn asked_for() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| larp_core::switch::on("LARP_THROTTLE_NV_COMPILER"))
+    *ON.get_or_init(|| crate::harvest::on("LARP_THROTTLE_NV_COMPILER", false))
 }
 
 /// What a driver compile thread is put at while the title is being played

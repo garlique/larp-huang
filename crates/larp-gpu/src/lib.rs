@@ -22,6 +22,7 @@ mod aftermath;
 mod allocators;
 mod askwhy;
 mod awake;
+pub mod harvest;
 mod texheap;
 mod barriers;
 mod byteviews;
