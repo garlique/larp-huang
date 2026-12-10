@@ -242,6 +242,9 @@ FORK_DEFAULTS = [
     "the fed graphics heap is written by the CPU straight into card memory, not",
     "  through the copy queue (from Vespera, 9b723de); LARP_FED_IN_PLACE=0 and",
     "  LARP_FED_UNLOCKED=0 put the copies back",
+    "ray-traced shadows and reflections go through DLSS Ray Reconstruction",
+    "  (rickestrickster's, on by default); LARP_DLSS_RR=0 or off puts the title's",
+    "  own denoisers and plain DLSS Super Resolution back",
 ]
 
 
