@@ -345,6 +345,77 @@ fn current_thread() -> *mut c_void {
 /// threads run (the module's text). Called first by such a thread.
 pub fn title_thread() {
     bind(current_thread(), Side::Title);
+    flush_denormals();
+}
+
+/// MXCSR's flush-to-zero (bit 15, on results) and denormals-are-zero (bit 6,
+/// on inputs) bits.
+#[cfg(target_arch = "x86_64")]
+const FTZ_DAZ: u32 = 0x8000 | 0x0040;
+
+/// Whether this thread was told to flush denormals, said once.
+#[cfg(target_arch = "x86_64")]
+static DENORMALS_FLUSHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Gives a title thread the console's denormal handling.
+///
+/// The console's audio and physics paths run on hardware where a denormal - a
+/// float smaller than about 1.2e-38 - costs the same as any other number. On
+/// x86-64 it can cost a microsecond, because the arithmetic unit hands the
+/// result to a microcode assist: a mixing bus that has settled into tiny
+/// residuals, or a physics joint at rest, then spends its budget on numbers
+/// that are, to every purpose, zero. That is the shape of a long-running
+/// session's slow audio crackle and of a frame that gets worse the longer the
+/// game has been up, with nothing in a log to point at.
+///
+/// Both bits together, as the console's ABI has them: inputs read as zero and
+/// results underflow to zero. Nothing else about the rounding mode moves, and
+/// the change is per-thread, so a thread of ours that wants true subnormals
+/// (none does today) is free to clear them again.
+///
+/// `LARP_DENORMALS=keep` leaves the title's own handling alone, for an A/B or
+/// for a title that really does use subnormals as data.
+fn flush_denormals() {
+    #[cfg(target_arch = "x86_64")]
+    if !keeps_denormals() {
+        // (MXCSR has no stable accessor that is not these two intrinsics: this
+        // toolchain deprecates them in favour of writing the two instructions in
+        // assembly, and two bits of a thread's own control word are not worth
+        // hand-written asm in a compatibility layer.)
+        #[allow(deprecated)]
+        // SAFETY: MXCSR is this thread's own control word, and the two bits set
+        // here only ever push denormals to zero; the read keeps every other
+        // field (the rounding mode and the exception masks) as it is.
+        unsafe {
+            std::arch::x86_64::_mm_setcsr(std::arch::x86_64::_mm_getcsr() | FTZ_DAZ);
+        }
+        if !DENORMALS_FLUSHED.swap(true, Relaxed) {
+            tracing::info!(
+                "thread placement: title threads flush denormals (FTZ and DAZ), as the console's hardware does; LARP_DENORMALS=keep leaves the title's own handling"
+            );
+        }
+    }
+}
+
+/// `LARP_DENORMALS` as read from `value`: `keep` (or a word that means it)
+/// leaves the hardware's default subnormal handling alone, anything else -
+/// including unset - flushes. Read apart from the environment, so the default
+/// is a test rather than a test that owns the process' environment.
+fn parse_keeps_denormals(value: Option<&std::ffi::OsStr>) -> bool {
+    match larp_core::switch::word_in("LARP_DENORMALS", value, &["keep", "flush"]) {
+        Some("keep") => true,
+        Some("flush") => false,
+        // (Unset or empty, and any word that is not one of the two after the
+        // warning `word_in` already gave: the console's behaviour is the one
+        // every session so far has been balanced for.)
+        _ => false,
+    }
+}
+
+/// Whether this run leaves denormals to the title.
+fn keeps_denormals() -> bool {
+    static KEEP: OnceLock<bool> = OnceLock::new();
+    *KEEP.get_or_init(|| parse_keeps_denormals(std::env::var_os("LARP_DENORMALS").as_deref()))
 }
 
 /// [`title_thread`] for a thread of the layer's that does a frame's work
@@ -732,7 +803,7 @@ pub(crate) fn module() -> HleModule {
 mod tests {
     use super::{
         CONSOLE_PROCESSORS, CREATE_SUSPENDED, Mode, capped, largest_cache_mask, parse_boost,
-        parse_ceiling, parse_mode, resume_created_thread,
+        parse_ceiling, parse_keeps_denormals, parse_mode, resume_created_thread,
     };
     use std::ffi::c_void;
     use std::ffi::OsStr;
@@ -780,6 +851,20 @@ mod tests {
             "a ceiling never raises a thread, whatever its value"
         );
         assert_eq!(capped(THREAD_PRIORITY_HIGHEST, None), THREAD_PRIORITY_HIGHEST, "no ceiling: as asked");
+    }
+
+    /// The console's denormal handling is the default, and `keep` is the only
+    /// word that takes it away: a flush that cannot be turned off cannot be
+    /// measured, and a subnormal-using title would have no way to say so.
+    #[test]
+    fn denormals_are_flushed_unless_they_are_asked_to_be_kept() {
+        let keeps = |v: &str| parse_keeps_denormals(Some(OsStr::new(v)));
+        assert!(!parse_keeps_denormals(None), "unset: the console's handling");
+        assert!(!keeps(""), "empty is as unset");
+        assert!(!keeps("flush"));
+        assert!(keeps("keep"));
+        assert!(keeps("KEEP"), "case, as every switch reads it");
+        assert!(keeps(" keep "), "and cmd's trailing space");
     }
 
     #[test]
