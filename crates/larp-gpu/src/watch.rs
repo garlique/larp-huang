@@ -27,6 +27,114 @@ pub(crate) const PAGE: usize = 64 << 10;
 /// The kernel's page, the unit of its answers.
 const KERNEL_PAGE: usize = 4096;
 
+/// Whether a refresh of a stale write-watched page may copy only the 4 KiB
+/// sub-pages the kernel named (`LARP_DIRTY_4K=0` copies whole pages, which is what
+/// this did before the masks existed; on by default, and on with the harvest).
+///
+/// The kernel reports at 4 KiB and we track at 64 KiB, because tracking at 4 KiB
+/// costs the journal more than the copies save. Keeping the bits beside the page
+/// note costs nothing extra at all - the answer is already in hand - and it lets a
+/// copy that holds the page take the 8 KiB the title touched instead of the 64 KiB
+/// it happened to live in.
+pub(crate) fn dirty4k() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::harvest::on("LARP_DIRTY_4K", true))
+}
+
+/// Notes the answer of one `GetWriteWatch` (`count` entries of `found`): every
+/// 64 KiB page it touched gets its
+/// note in the journal, and - with [`dirty4k`] - the 4 KiB bits of it in the sub
+/// journal, whose entry says which asking the bits belong to and which one they
+/// replaced.
+fn note_found(j: &mut Journal, now: u64, count: usize) {
+    let d4k = dirty4k();
+    let mut last_page = usize::MAX;
+    let mut last_mask = 0u16;
+    // (The kernel's answer is ascending by address, so a page's bits arrive in one
+    // run and the run can be closed the moment the page changes.)
+    let flush = |j: &mut Journal, page: usize, mask: u16| {
+        let before = j.written.insert(page, now).unwrap_or(0);
+        if !d4k {
+            // (Off: a page's bits are meaningless, so the entry says "all of it",
+            // which is what the copier must then take.)
+            if j.sub.contains_key(&page) {
+                promote_sub_whole(&mut j.sub, page, now, before);
+            }
+            return;
+        }
+        record_sub_entry(&mut j.sub, page, now, before, mask);
+    };
+    let found = std::mem::take(&mut j.found);
+    for &at in &found[..count] {
+        let page = at / PAGE;
+        if page != last_page {
+            if last_page != usize::MAX {
+                flush(j, last_page, last_mask);
+            }
+            last_page = page;
+            last_mask = 0;
+        }
+        last_mask |= 1 << ((at % PAGE) / KERNEL_PAGE);
+    }
+    if last_page != usize::MAX {
+        flush(j, last_page, last_mask);
+    }
+    j.found = found;
+}
+
+/// Notes a whole page the guards caught a write in: the kernel never spoke of it,
+/// so all of it is taken.
+fn note_whole(j: &mut Journal, page: usize, now: u64) {
+    let before = j.written.insert(page, now).unwrap_or(0);
+    if dirty4k() {
+        record_sub_entry(&mut j.sub, page, now, before, u16::MAX);
+    } else if j.sub.contains_key(&page) {
+        promote_sub_whole(&mut j.sub, page, now, before);
+    }
+}
+
+/// Adds `mask` to `page`'s sub entry when it belongs to the same asking, and opens
+/// a new entry naming the asking it displaces when it does not.
+fn record_sub_entry(
+    sub: &mut BTreeMap<usize, (u64, u64, u16)>,
+    page: usize,
+    now: u64,
+    before: u64,
+    mask: u16,
+) {
+    if before == now {
+        if let Some(entry) = sub.get_mut(&page)
+            && entry.0 == now
+        {
+            entry.2 |= mask;
+        }
+    } else {
+        sub.insert(page, (now, before, mask));
+    }
+}
+
+/// Says that `page` holds no usable bits any more: its entry stays (so the copier
+/// keeps asking about it) but names every sub-page, which is what the copier reads
+/// as "take the whole page".
+fn promote_sub_whole(
+    sub: &mut BTreeMap<usize, (u64, u64, u16)>,
+    page: usize,
+    now: u64,
+    before: u64,
+) {
+    if let Some(entry) = sub.get_mut(&page) {
+        let prev = if entry.0 == now { entry.1 } else { before };
+        *entry = (now, prev, u16::MAX);
+    }
+}
+
+/// The sub entries covering `[first, last)`, in page order.
+fn sub_range(j: &Journal, first: usize, last: usize, subs: Option<&mut Vec<(usize, u64, u64, u16)>>) {
+    if let Some(subs) = subs {
+        subs.extend(j.sub.range(first..last).map(|(&p, &(a, b, m))| (p, a, b, m)));
+    }
+}
+
 /// The distance between two entries of `GetWriteWatch`'s answer, as the kernel
 /// last reported it: 0 until it has answered once. Windows answers at the
 /// allocation granularity for memory committed as the title's is (64 KiB),
@@ -107,6 +215,11 @@ struct Journal {
     /// Page number â†’ the asking that last found it written.
     /// and the per-2 MiB chunk marks the cold skip reads
     written: crate::shadow::WrittenPages,
+    /// With `LARP_DIRTY_4K` on: per 64 KiB page the asking the kernel last
+    /// reported writes in it, the asking before that, and the 4 KiB bits of the
+    /// last asking. A refresh of a page that the copy already holds copies the
+    /// sub-pages these bits name instead of the whole 64 KiB (`crate::shadow`).
+    sub: BTreeMap<usize, (u64, u64, u16)>,
     /// Room for the kernel's answer.
     found: Vec<usize>,
     /// Page ranges asked ahead for a submission's refreshes ([`ask_ahead`])
@@ -123,6 +236,7 @@ struct Journal {
 static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
     asked: 0,
     written: crate::shadow::WrittenPages::new(),
+    sub: BTreeMap::new(),
     found: Vec::new(),
     ahead: Vec::new(),
     ahead_asked: 0,
@@ -494,15 +608,7 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
         slow(started.elapsed().as_micros() as u64);
     }
     let now = j.ahead_asked;
-    let Journal { found, written, .. } = j;
-    let mut last_page = usize::MAX;
-    for &at in &found[..count] {
-        let page = at / PAGE;
-        if page != last_page {
-            last_page = page;
-            written.insert(page, now);
-        }
-    }
+    note_found(j, now, count);
     true
 }
 
@@ -519,9 +625,11 @@ fn writes_ahead_into(
     last: usize,
     out: &mut Vec<(usize, u64)>,
     marks: Option<&mut Vec<(usize, u64)>>,
+    subs: Option<&mut Vec<(usize, u64, u64, u16)>>,
 ) -> Option<u64> {
     if ahead_covers(&j.ahead, first, last) {
         j.written.extend_noted(first, last, marks, out);
+        sub_range(j, first, last, subs);
         Some(j.ahead_asked)
     } else {
         None
@@ -556,6 +664,7 @@ pub(crate) fn writes_into(
     end: usize,
     out: &mut Vec<(usize, u64)>,
     mut marks: Option<&mut Vec<(usize, u64)>>,
+    mut subs: Option<&mut Vec<(usize, u64, u64, u16)>>,
 ) -> Option<u64> {
     let _zone = larp_tracy::zone_fine!("write watch: writes in a range");
     use windows_sys::Win32::System::Memory::GetWriteWatch;
@@ -566,14 +675,14 @@ pub(crate) fn writes_into(
     // refresh threads share the journal without serializing on a mutex.
     {
         let j = journal_read();
-        if let Some(asked) = writes_ahead_into(&j, first, last, out, marks.as_deref_mut()) {
+        if let Some(asked) = writes_ahead_into(&j, first, last, out, marks.as_deref_mut(), subs.as_deref_mut()) {
             return Some(asked);
         }
     }
     let mut j = journal_write();
     let j = &mut *j;
     // Re-check after acquiring the write lock.
-    if let Some(asked) = writes_ahead_into(j, first, last, out, marks.as_deref_mut()) {
+    if let Some(asked) = writes_ahead_into(j, first, last, out, marks.as_deref_mut(), subs.as_deref_mut()) {
         return Some(asked);
     }
     let mut count = 0;
@@ -628,19 +737,14 @@ pub(crate) fn writes_into(
     }
     j.asked += 1;
     let now = j.asked;
-    let Journal { found, written, .. } = j;
-    let mut last_page = usize::MAX;
-    for &at in &found[..count] {
-        let page = at / PAGE;
-        if page != last_page {
-            last_page = page;
-            written.insert(page, now);
-        }
-    }
+    note_found(j, now, count);
     for page in guarded {
-        written.insert(page, now);
+        note_whole(j, page, now);
     }
+    let Journal { written, sub, .. } = &*j;
+    let _ = sub;
     written.extend_noted(first, last, marks, out);
+    sub_range(j, first, last, subs);
     Some(now)
 }
 
@@ -2300,6 +2404,39 @@ pub(crate) mod calls {
 
 #[cfg(test)]
 mod tests {
+    /// A page's sub entry is what a refresh trusts to copy less than the whole
+    /// page, so the three things it has to get right are pinned: bits of one asking
+    /// collect into one entry, a newer asking replaces the entry and names the one
+    /// it displaced, and an entry whose bits are meaningless says "all of it" rather
+    /// than nothing.
+    #[test]
+    fn a_pages_sub_entry_collects_one_askings_bits_and_names_the_one_it_replaced() {
+        let mut sub = BTreeMap::new();
+        // (The first group of the page, at asking 5, which had last been noted at
+        // asking 3.)
+        record_sub_entry(&mut sub, 40, 5, 3, 0b0011);
+        assert_eq!(sub[&40], (5, 3, 0b0011), "the entry names its asking and the one before");
+
+        // (Another group of the same page in the same asking joins it.)
+        record_sub_entry(&mut sub, 40, 5, 5, 0b1000);
+        assert_eq!(sub[&40], (5, 3, 0b1011), "the same asking joins bits");
+
+        // (A later asking starts a new entry and pushes the older asking down.)
+        record_sub_entry(&mut sub, 40, 9, 5, 0b0100);
+        assert_eq!(sub[&40], (9, 5, 0b0100), "a newer asking replaces, remembering the older");
+
+        // (A page whose bits are no longer usable says so by naming every
+        // sub-page, keeping the asking the bits were displaced from.)
+        promote_sub_whole(&mut sub, 40, 12, 9);
+        assert_eq!(sub[&40], (12, 9, u16::MAX), "whole, with the asking it displaces kept");
+        // (An entry of the very same asking keeps its own predecessor rather than
+        // the one the caller passes, which is the asking the bits belonged to.)
+        let mut one = BTreeMap::new();
+        record_sub_entry(&mut one, 7, 4, 0, 0b0001);
+        promote_sub_whole(&mut one, 7, 4, 0);
+        assert_eq!(one[&7], (4, 0, u16::MAX), "the same asking: the entry's own predecessor");
+    }
+
     /// The answer's room, in entries: sixteen per console page while the kernel
     /// has never reported a step (what every ask reserved before any report was
     /// believed), one per console page at the allocation granularity it answers
@@ -2344,6 +2481,7 @@ mod tests {
         let mut j = Journal {
             asked: 0,
             written: crate::shadow::WrittenPages::new(),
+    sub: BTreeMap::new(),
             found: Vec::new(),
             ahead: Vec::new(),
             ahead_asked: 0,
@@ -2911,6 +3049,7 @@ mod tests {
         let mut j = Journal {
             asked: 42,
             written: crate::shadow::WrittenPages::new(),
+    sub: BTreeMap::new(),
             found: Vec::new(),
             ahead: vec![(10, 20), (30, 40)],
             ahead_asked: 42,
@@ -2919,12 +3058,15 @@ mod tests {
         j.written.insert(12, 39);
         j.written.insert(15, 42);
         j.written.insert(35, 41);
+        j.sub.insert(12, (39, 30, 0b0011));
+        j.sub.insert(15, (42, 33, 0b1100));
+        j.sub.insert(35, (41, 31, 0b0100));
 
         // Uncovered range returns None without touching `out`.
         let mut out = Vec::with_capacity(16);
         let cap_before = out.capacity();
         assert_eq!(asked_any_in(&j, 5, 15, |_, _| true), None);
-        assert_eq!(writes_ahead_into(&j, 20, 30, &mut out, None), None);
+        assert_eq!(writes_ahead_into(&j, 20, 30, &mut out, None, None), None);
         assert!(out.is_empty());
 
         // Covered range checks predicate without allocating.
@@ -2934,7 +3076,19 @@ mod tests {
 
         // Covered writes fill `out` in order and preserve caller capacity across reuse.
         let mut marks = Vec::new();
-        assert_eq!(writes_ahead_into(&j, 10, 20, &mut out, Some(&mut marks)), Some(42));
+        let mut subs = Vec::new();
+        assert_eq!(
+            writes_ahead_into(&j, 10, 20, &mut out, Some(&mut marks), Some(&mut subs)),
+            Some(42)
+        );
+        // (The journal's own sub entries for the range ride along with the pages:
+        // page 12 was noted at 39 and page 15 at 42, each with whatever bits the
+        // test gave them.)
+        assert_eq!(
+            subs.iter().map(|(p, _, _, _)| *p).collect::<Vec<_>>(),
+            vec![12, 15],
+            "one entry per page of the range the journal has bits for"
+        );
         // (The chunk marks covering that range come out with the pages, in the same
         // one look at the journal: page 12 and page 15 share a chunk, and the note
         // at 35 is in another one.)
@@ -2942,7 +3096,7 @@ mod tests {
         assert_eq!(marks[0].1, 2, "the chunk's mark is the count of notes when the later one was made");
         assert_eq!(out, vec![(12, 39), (15, 42)]);
         out.clear();
-        assert_eq!(writes_ahead_into(&j, 30, 40, &mut out, None), Some(42));
+        assert_eq!(writes_ahead_into(&j, 30, 40, &mut out, None, None), Some(42));
         assert_eq!(out, vec![(35, 41)]);
         assert_eq!(out.capacity(), cap_before);
     }
@@ -2956,6 +3110,7 @@ mod tests {
         let mut j = Journal {
             asked: 100,
             written: crate::shadow::WrittenPages::new(),
+    sub: BTreeMap::new(),
             found: Vec::new(),
             ahead: vec![(0, 4096)],
             ahead_asked: 100,
@@ -3009,7 +3164,7 @@ mod tests {
         for i in 0..QUERIES {
             let (first, last) = ranges[i & 63];
             scratch.clear();
-            let _ = writes_ahead_into(black_box(&j), first, last, &mut scratch, None);
+            let _ = writes_ahead_into(black_box(&j), first, last, &mut scratch, None, None);
             new_pages += black_box(&scratch).len();
         }
         let new_writes_ms = t3.elapsed().as_secs_f64() * 1000.0;

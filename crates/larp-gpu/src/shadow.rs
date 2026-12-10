@@ -56,29 +56,44 @@ pub(crate) mod cold_skip;
 
 pub(crate) use cold_skip::Written as WrittenPages;
 
-/// Chunks' pages walked and pages passed over, since the last report: the pair
-/// that says whether the cold skip is saving walks on this machine. Counted where
-/// counting is reported - the copies line - and nowhere else.
+/// Pages walked, pages passed over, and runs cut to 4 KiB, since the last report:
+/// the numbers that say whether the cold skip and the dirty bits are saving walks
+/// and copies on this machine. Counted where counting is reported - the copies line
+/// - and nowhere else.
 #[cfg(feature = "diagnostics")]
-static COLD_SKIP: [std::sync::atomic::AtomicU64; 2] =
-    [const { std::sync::atomic::AtomicU64::new(0) }, const { std::sync::atomic::AtomicU64::new(0) }];
+static COLD_SKIP: [std::sync::atomic::AtomicU64; 3] = [
+    const { std::sync::atomic::AtomicU64::new(0) },
+    const { std::sync::atomic::AtomicU64::new(0) },
+    const { std::sync::atomic::AtomicU64::new(0) },
+];
 
 /// The cold skip's counters, taken and reset for one report line.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn cold_skip_since_line() -> (u64, u64) {
+pub(crate) fn cold_skip_since_line() -> (u64, u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
-    (COLD_SKIP[0].swap(0, Relaxed), COLD_SKIP[1].swap(0, Relaxed))
+    (
+        COLD_SKIP[0].swap(0, Relaxed),
+        COLD_SKIP[1].swap(0, Relaxed),
+        COLD_SKIP[2].swap(0, Relaxed),
+    )
 }
 
 /// What one refresh's walk decided: the byte ranges to copy, the pages it walked
 /// and the pages it passed over because a chunk's journal mark had not moved
 /// (`cold_skip`), and - in diagnostics builds - why each page was copied.
+/// The kernel's page, the unit a `GetWriteWatch` answer arrives in.
+const KERNEL_PAGE: usize = 4096;
+
 pub(crate) struct StalePlan {
     runs: Vec<(usize, usize)>,
     #[cfg(feature = "diagnostics")]
     why: Vec<(usize, usize, bool)>,
     walked: usize,
     passed: usize,
+    /// Runs the 4 KiB bits of a page's note cut a copy down to
+    /// (`crate::watch::dirty4k`): what a refresh took in sub-pages rather than
+    /// whole pages.
+    subcut: usize,
 }
 
 /// Adds `[a, b)` to `runs`, joined onto the last one when they meet: two stale
@@ -116,6 +131,7 @@ fn plan_stale_spans(
     now: u64,
     written: &[(usize, u64)],
     marks: Option<&[(usize, u64)]>,
+    subs: &[(usize, u64, u64, u16)],
 ) -> StalePlan {
     let base = start / PAGE;
     let end = start + len;
@@ -124,10 +140,11 @@ fn plan_stale_spans(
         .zip(verified)
         .map(|(marks, verified)| cold_skip::Chunks::new(verified, pages.clone(), marks));
     let mut writes = written.iter().peekable();
+    let mut sub_iter = subs.iter().peekable();
     let (mut runs, mut run): (Vec<(usize, usize)>, Option<usize>) = (Vec::new(), None);
     #[cfg(feature = "diagnostics")]
     let mut why: Vec<(usize, usize, bool)> = Vec::new();
-    let (mut walked, mut passed) = (0usize, 0usize);
+    let (mut walked, mut passed, mut subcut) = (0usize, 0usize, 0usize);
     let last = (to - 1) / PAGE;
     for span in cold_skip::spans(from / PAGE, last) {
         if chunks.as_ref().is_some_and(|c| c.unchanged(&span)) {
@@ -150,20 +167,63 @@ fn plan_stale_spans(
                 }
                 _ => 0,
             };
+            while sub_iter.peek().is_some_and(|s| s.0 < page) {
+                sub_iter.next();
+            }
+            // (The sub entry only speaks for this page's current note: an entry
+            // from an older asking names bits the copy may already hold.)
+            let sub = sub_iter
+                .peek()
+                .filter(|s| s.0 == page && s.1 == write && write != 0)
+                .map(|s| (s.2, s.3));
             let at = &mut copied[page - base];
-            if *at == 0 || write > *at {
-                #[cfg(feature = "diagnostics")]
-                {
-                    let (x, y) = ((page * PAGE).max(from), ((page + 1) * PAGE).min(to));
-                    why.push((x, y, *at == 0));
-                }
+            // (What the copy held going in, read before this refresh notes the page:
+            // a page the copy has never taken is taken whole however good the sub
+            // bits are, because there is nothing in the copy to keep.)
+            let taken = *at;
+            if taken == 0 || write > taken {
                 // A page only partly in the range is copied in part: it stays
                 // stale for the rest.
                 if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
                     *at = now;
                 }
                 all_fresh &= cold_skip::fresh(*at, write);
-                run.get_or_insert(page);
+                // The page is stale. With bits that say which 4 KiB of it moved,
+                // and a copy that already holds the page (so the rest of it is
+                // right), take only those runs; a first copy of a page takes all
+                // of it, as there is nothing in the copy to keep.
+                if let Some((prev_ask, bits)) = sub
+                    && taken != 0
+                    && prev_ask <= taken
+                    && bits != 0
+                    && bits != u16::MAX
+                {
+                    if let Some(first) = run.take() {
+                        push_contiguous_run(
+                            &mut runs,
+                            (first * PAGE).max(from),
+                            (page * PAGE).min(to),
+                        );
+                    }
+                    const SUB_PAGES: usize = 16; // 64 KiB of 4 KiB sub-pages
+                    let mut k = 0usize;
+                    while k < SUB_PAGES {
+                        if bits & (1 << k) == 0 {
+                            k += 1;
+                            continue;
+                        }
+                        let k_start = k;
+                        while k < SUB_PAGES && (bits & (1 << k)) != 0 {
+                            k += 1;
+                        }
+                        let sub_from = (page * PAGE + k_start * KERNEL_PAGE).max(from);
+                        let sub_to = (page * PAGE + k * KERNEL_PAGE).min(to);
+                        push_contiguous_run(&mut runs, sub_from, sub_to);
+                        subcut += 1;
+                    }
+                } else {
+                    run.get_or_insert(page);
+                }
             } else {
                 all_fresh &= cold_skip::fresh(*at, write);
                 if let Some(first) = run.take() {
@@ -184,6 +244,7 @@ fn plan_stale_spans(
         why,
         walked,
         passed,
+        subcut,
     }
 }
 
@@ -426,6 +487,11 @@ thread_local! {
     /// The chunk marks of one refresh's range, kept between them: `(chunk,
     /// mark)` pairs, ascending, for the cold skip to walk beside the pages.
     static MARKS_SCRATCH: std::cell::RefCell<Vec<(usize, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The 4 KiB bits of the pages of one refresh's range, kept between them:
+    /// `(page, asking, asking before it, bits)`, in page order
+    /// (`crate::watch::dirty4k`).
+    static SUBS_SCRATCH: std::cell::RefCell<Vec<(usize, u64, u64, u16)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Since the last frame line: bytes copied to card sides and the ranges
@@ -3033,7 +3099,7 @@ impl Shadow {
             // 4-5 times a frame for "0 pages looked at".
             let Some((now, stale)) = WATCH_SCRATCH.with(|cell| {
                 let mut written = cell.borrow_mut();
-                let now = crate::watch::writes_into(a, e, &mut written, None)?;
+                let now = crate::watch::writes_into(a, e, &mut written, None, None)?;
                 let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
                 let stale: Vec<usize> = written
                     .iter()
@@ -3250,7 +3316,7 @@ impl Shadow {
                 let asking = std::time::Instant::now();
                 let copied_opt = WATCH_SCRATCH.with(|cell| {
                     let mut written = cell.borrow_mut();
-                    let now = crate::watch::writes_into(first, last, &mut written, None)?;
+                    let now = crate::watch::writes_into(first, last, &mut written, None, None)?;
                     self.watched.store(1, Ordering::Relaxed);
                     #[cfg(feature = "diagnostics")]
                     {
@@ -3348,11 +3414,14 @@ impl Shadow {
                 // a page and its chunk's mark cannot come from two askings.)
                 let skip = cold_skip::mode() != 0;
                 let mut marks = MARKS_SCRATCH.with(|m| std::mem::take(&mut *m.borrow_mut()));
+                let d4k = crate::watch::dirty4k();
+                let mut subs = SUBS_SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
                 let now = crate::watch::writes_into(
                     from,
                     to,
                     &mut written,
                     skip.then_some(&mut marks),
+                    d4k.then_some(&mut subs),
                 )?;
                 self.watched.store(1, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
@@ -3362,8 +3431,16 @@ impl Shadow {
                     crate::regions::asked(from, us);
                     crate::askwhy::asked(from, to, us);
                 }
-                let copied = self.copy_stale(from, to, now, &written, skip.then_some(&marks));
+                let copied = self.copy_stale(
+                    from,
+                    to,
+                    now,
+                    &written,
+                    skip.then_some(&marks),
+                    if d4k { &subs[..] } else { &[] },
+                );
                 MARKS_SCRATCH.with(|m| *m.borrow_mut() = marks);
+                SUBS_SCRATCH.with(|s| *s.borrow_mut() = subs);
                 Some(copied)
             });
             if let Some(copied) = copied_opt {
@@ -3407,6 +3484,7 @@ impl Shadow {
         now: u64,
         written: &[(usize, u64)],
         marks: Option<&[(usize, u64)]>,
+        subs: &[(usize, u64, u64, u16)],
     ) -> usize {
         let plan = {
             let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
@@ -3423,6 +3501,7 @@ impl Shadow {
                 now,
                 written,
                 marks,
+                subs,
             )
         };
         #[cfg(feature = "diagnostics")]
@@ -3443,6 +3522,7 @@ impl Shadow {
             use std::sync::atomic::Ordering::Relaxed;
             COLD_SKIP[0].fetch_add(plan.walked as u64, Relaxed);
             COLD_SKIP[1].fetch_add(plan.passed as u64, Relaxed);
+            COLD_SKIP[2].fetch_add(plan.subcut as u64, Relaxed);
         }
         bytes
     }
@@ -5403,7 +5483,8 @@ mod tests {
                     verified: &mut Vec<u64>,
                     now: u64,
                     written: &[(usize, u64)],
-                    marks: Option<&[(usize, u64)]>| {
+                    marks: Option<&[(usize, u64)]>,
+                    subs: &[(usize, u64, u64, u16)]| {
             let p = super::plan_stale_spans(
                 start,
                 pages * page,
@@ -5414,6 +5495,7 @@ mod tests {
                 now,
                 written,
                 marks,
+                subs,
             );
             (
                 p.runs.iter().map(|(a, b)| (a - start, b - a)).collect::<Vec<_>>(),
@@ -5424,13 +5506,13 @@ mod tests {
 
         // (1) The first refresh: every page is new, so all of the copy's own
         // pages are copied, and each chunk believed against its mark (0) at 1.)
-        let (runs, walked, passed) = plan(&mut copied, &mut verified, 1, &written, Some(&marks));
+        let (runs, walked, passed) = plan(&mut copied, &mut verified, 1, &written, Some(&marks), &[]);
         assert_eq!(runs, vec![(0, pages * page)], "one run over the whole copy");
         assert_eq!((walked, passed), (pages, 0), "every page walked, none passed");
         assert_eq!(verified, vec![1, 1, 1], "every chunk the copy touches believed");
 
         // (2) Nothing noted since: all of it is passed over, and nothing copied.)
-        let (runs, walked, passed) = plan(&mut copied, &mut verified, 2, &written, Some(&marks));
+        let (runs, walked, passed) = plan(&mut copied, &mut verified, 2, &written, Some(&marks), &[]);
         assert!(runs.is_empty(), "nothing to copy");
         assert_eq!((walked, passed), (0, pages), "nothing walked, everything passed");
 
@@ -5439,7 +5521,7 @@ mod tests {
         let stale = base + chunk + 3;
         marks.push((stale / chunk, 7));
         written.push((stale, 7));
-        let (runs, walked, passed) = plan(&mut copied, &mut verified, 8, &written, Some(&marks));
+        let (runs, walked, passed) = plan(&mut copied, &mut verified, 8, &written, Some(&marks), &[]);
         assert_eq!(
             runs,
             vec![((stale - base) * page, page)],
@@ -5450,7 +5532,7 @@ mod tests {
 
         // (4) The same note, no newer mark: nothing is stale, and the walked chunk
         // is believed again from that walk.)
-        let (runs, walked, passed) = plan(&mut copied, &mut verified, 9, &written, Some(&marks));
+        let (runs, walked, passed) = plan(&mut copied, &mut verified, 9, &written, Some(&marks), &[]);
         assert!(runs.is_empty(), "the copy took it at 8");
         assert_eq!((walked, passed), (0, pages), "every chunk believed again");
 
@@ -5458,7 +5540,7 @@ mod tests {
         // range is walked page by page and reaches the same answer, which is the
         // claim that the skip changes the cost and not the result.)
         let mut plain = copied.clone();
-        let (runs, walked, passed) = plan(&mut plain, &mut Vec::new(), 10, &written, None);
+        let (runs, walked, passed) = plan(&mut plain, &mut Vec::new(), 10, &written, None, &[]);
         assert!(runs.is_empty(), "nothing stale, found by walking it all");
         assert_eq!((walked, passed), (pages, 0), "the whole range walked");
 
@@ -5470,9 +5552,91 @@ mod tests {
         marks2.push((late / chunk, 20));
         let mut written2 = written.clone();
         written2.push((late, 20));
-        let (runs, walked, passed) = plan(&mut copied, &mut verified, 21, &written2, Some(&marks2));
+        let (runs, walked, passed) = plan(&mut copied, &mut verified, 21, &written2, Some(&marks2), &[]);
         assert_eq!(runs, vec![((late - base) * page, page)], "the last page of the last chunk");
         assert!(walked > 0 && passed + walked == pages, "one chunk walked, the rest passed");
+    }
+
+    /// The 4 KiB bits a `GetWriteWatch` answer arrives in let a refresh of a page
+    /// the copy already holds take only the sub-pages that moved. Three things have
+    /// to be true for that and each is asserted: the entry has to belong to the
+    /// page's current note, the copy has to hold the page already, and the bits have
+    /// to say something (neither nothing nor everything).
+    #[test]
+    fn a_pages_dirty_bits_let_a_refresh_take_the_sub_pages_that_moved() {
+        let page = super::PAGE;
+        let sub = page / 16; // the kernel's 4 KiB page: sixteen of them in ours
+        let start = 0x2_0000_0000usize;
+        let pages = 4usize;
+        let base = start / page;
+        let stale = base + 1; // the page the title wrote into
+        let bits = 0b11_0000_0100u16; // bit 2, and bits 8 and 9
+        let written = vec![(stale, 5u64)];
+        let subs = vec![(stale, 5u64, 3u64, bits)];
+        let plan = |copied: &mut [u64], now: u64, subs: &[(usize, u64, u64, u16)]| {
+            let p = super::plan_stale_spans(
+                start,
+                pages * page,
+                copied,
+                None,
+                start,
+                start + pages * page,
+                now,
+                &written,
+                None,
+                subs,
+            );
+            (
+                p.runs.iter().map(|(a, b)| (*a - start, *b - *a)).collect::<Vec<_>>(),
+                p.subcut,
+            )
+        };
+
+        // (The copy holds the written page and the one before it, and has never
+        // taken the two after it: those two are new and taken whole, and only the
+        // held page is cut to the runs the bits name.)
+        let mut copied = [3u64, 3, 0, 0];
+        let (runs, subcut) = plan(&mut copied, 7, &subs);
+        assert_eq!(
+            runs,
+            vec![
+                (page + 2 * sub, sub),
+                (page + 8 * sub, 2 * sub),
+                // (The two never-taken pages after it are contiguous, so they leave
+                // as one copy - which is what a whole-page copy always did, and what
+                // a cut page makes neighbours of.)
+                (2 * page, 2 * page),
+            ],
+            "the held page cut to its two bit runs, the never-taken pages whole and joined"
+        );
+        assert_eq!(subcut, 2, "two runs cut");
+
+        // (Nothing held anywhere: a page with no bytes in the copy to keep is taken
+        // whole, bits or no bits.)
+        let mut fresh = [0u64; 4];
+        let (runs, subcut) = plan(&mut fresh, 7, &subs);
+        assert_eq!(
+            runs,
+            vec![(0, pages * page)],
+            "a first copy takes the whole copy in one run: nothing held, nothing cut"
+        );
+        assert_eq!(subcut, 0, "and cuts nothing");
+
+        // (Bits from an older asking than the page's note describe a write the copy
+        // already took: not trusted, so the page goes whole.)
+        let mut copied = [3u64, 3, 0, 0];
+        let old_bits = vec![(stale, 4u64, 2u64, bits)];
+        let (runs, subcut) = plan(&mut copied, 7, &old_bits);
+        assert_eq!(runs[0], (page, 3 * page), "the stale page taken whole, joined");
+        assert_eq!(subcut, 0, "trusting nothing");
+
+        // (Bits that name every sub-page are the same answer as no bits at all,
+        // which is what `LARP_DIRTY_4K=0` has to mean.)
+        let mut a = [3u64, 3, 0, 0];
+        let mut b = [3u64, 3, 0, 0];
+        let (all_bits, _) = plan(&mut a, 7, &[(stale, 5u64, 3u64, u16::MAX)]);
+        let (none, _) = plan(&mut b, 7, &[]);
+        assert_eq!(all_bits, none, "everything-is-dirty is the whole page");
     }
 
     #[test]

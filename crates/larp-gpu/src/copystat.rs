@@ -1129,7 +1129,7 @@ pub(crate) fn log(frames: f64) {
          {:.0} skipped {:.1} MB; {:.0} runs {:.1} ms; {:.0} queries {:.2} ms, moves {:.2} ms, \
          {:.2} MB unmapped; {:.0} page faults; {:.0} watches {:.2} ms, {:.1} MB checked, {:.1} MB \
          unchanged; {:.1} fallbacks; {:.0} guard faults; feed lock {:.0} waits {:.2} ms; \
-         cold skip {:.0} pages walked {:.0} passed over",
+         cold skip {:.0} pages walked {:.0} passed over, {:.0} cut to 4 KiB runs",
         c[C::Submissions as usize],
         c[C::Copies as usize],
         mb(c[C::CopyBytes as usize]),
@@ -1157,6 +1157,7 @@ pub(crate) fn log(frames: f64) {
         // since a walk left the copy's pages of it fresh.)
         cold.0 as f64 / frames,
         cold.1 as f64 / frames,
+        cold.2 as f64 / frames,
     );
     tracing::debug!(
         "recording per frame ({frames:.0} frames): {:.0} list calls {:.1} ms (all recording \
