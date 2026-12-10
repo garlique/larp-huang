@@ -1023,12 +1023,6 @@ fn spec_mv_wanted() -> bool {
     env_ok && hit_distance_wanted()
 }
 
-/// How many frames have had their G-buffer unpacked for the guide: non-zero once
-/// Ray Reconstruction is actually running, as opposed to merely asked for.
-pub(crate) fn unpacked_made() -> u64 {
-    UNPACKED_COUNT.load(std::sync::atomic::Ordering::Relaxed)
-}
-
 fn guide_filter_wanted() -> bool {
     static ENV: OnceLock<bool> = OnceLock::new();
     *ENV.get_or_init(|| {
