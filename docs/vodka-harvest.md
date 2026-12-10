@@ -29,6 +29,9 @@ stays a warning on the paper that ships.
 | --- | --- | --- |
 | **V-07** EcoQoS refused, process-wide and per compile thread | `818a36ca` | none — take it out by reverting; watch a warm-start compile after an Alt-Tab |
 | **V-02** the title's priority raises capped, its boost refusal refused | `05f117c4` | `LARP_TITLE_PRIORITY_MAX=off` (and `LARP_PRIORITY_BOOST=allow`) vs unset — judged by ear and by p99 |
+| **V-03** MXCSR FTZ+DAZ on every title thread | `67bad1de` | `LARP_DENORMALS=keep` vs unset — heard, not seen: listen late in a session |
+| **V-12** a voice stops re-walking its packet for every XMA frame | `c1045216` | none: the decode is asserted byte-identical, so there is nothing to turn off |
+| **V-23** the driver's own compile threads moved per phase | `b9b131e9` | `LARP_THROTTLE_NV_COMPILER=1` (their own measurement says off is safer — A/B decides) and `LARP_NV_COMPILER_PRIO` |
 
 Both are `Cache: NONE`, `cargo test -p larp-hle -p larp-gpu` green (378 + 594), diagnostics
 build clean, **not yet run in game** — which is what the A/B against `main` is for.
