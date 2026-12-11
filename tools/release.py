@@ -118,13 +118,120 @@ def leaked(exe):
     return sum(len(re.findall(re.escape(n), data, re.IGNORECASE)) for n in personal_bytes())
 
 
-def build(release):
-    env = dict(os.environ, LARP_BUILD=release, RUSTFLAGS=" ".join(remap_flags()))
-    print(f"release: building with LARP_BUILD={release} and {len(env['RUSTFLAGS'].split())} remaps")
-    r = subprocess.run(["cargo", "build", "--release", "-p", "larp", "--offline"], cwd=ROOT, env=env)
+def tuned_flags(args):
+    """The `-C` flags this build is tuned by, beyond the remaps: one CPU generation,
+    and profile-guided optimisation in one of its two directions.
+
+    Both are opt-in per invocation and neither is a default, and the reason is the same
+    for both: they make the binary faster on the machine they were made for and *unable
+    to run* (a `v3` build takes an illegal instruction on a pre-AVX2 CPU) or quietly
+    unrepresentative (a PGO build trained on someone's two-minute drive) on someone
+    else's. A build that carries either says so in BUILD.txt and in the zip's name, so
+    a tuned artifact cannot be handed out as the shippable one by mistake.
+    """
+    flags = []
+    if args.cpu:
+        flags.append(f"-Ctarget-cpu={args.cpu}")
+    if args.pgo_instrument:
+        out = args.pgo_out or os.path.join(ROOT, "pgo", "raw")
+        os.makedirs(out, exist_ok=True)
+        flags.append(f"-Cprofile-generate={out}")
+    if args.pgo_use:
+        flags.append(f"-Cprofile-use={merge_profile(args)}")
+        flags.append("-Cllvm-args=-pgo-warn-missing-profile")
+    return flags
+
+
+def profdata():
+    """The `llvm-profdata` that came with this rustc: merging with a different LLVM
+    than the one that wrote the raw files is how a profile silently trains nothing."""
+    sysroot = subprocess.run(["rustc", "--print", "sysroot"], capture_output=True, text=True).stdout.strip()
+    for host in ("x86_64-pc-windows-msvc", "x86_64-pc-windows-gnu"):
+        for name in ("llvm-profdata.exe", "llvm-profdata"):
+            at = os.path.join(sysroot, "lib", "rustlib", host, "bin", name)
+            if os.path.exists(at):
+                return at
+    die("no llvm-profdata beside this rustc (rustup component add llvm-tools)")
+
+
+def merge_profile(args):
+    """Merges the collected `.profraw` into the one file the build reads, refusing a
+    build that would claim PGO while trained on nothing - and on nothing *from this
+    revision*, which is the way a tuned build ends up tuned for someone else's day."""
+    raw_dir = args.pgo_out or os.path.join(ROOT, "pgo", "raw")
+    raw = [os.path.join(raw_dir, f) for f in sorted(os.listdir(raw_dir))] if os.path.isdir(raw_dir) else []
+    raw = [f for f in raw if f.endswith(".profraw")]
+    if not raw:
+        die(f"--pgo-use: no .profraw in {raw_dir}; build with --pgo-instrument, play, then merge")
+    stamp = os.path.join(raw_dir, "REVISION")
+    here = sh("git", "rev-parse", "--short", "HEAD")
+    if os.path.exists(stamp):
+        was = open(stamp, encoding="utf-8").read().strip()
+        if was != here:
+            die(f"--pgo-use: the profile was collected at {was}, this build is {here}; "
+                "a profile trained on other code tunes for other code - collect it again")
+    else:
+        die(f"--pgo-use: {raw_dir} has no REVISION stamp from a --pgo-instrument build of this tree")
+    merged = os.path.join(ROOT, "pgo", "merged.fdata")
+    os.makedirs(os.path.dirname(merged), exist_ok=True)
+    print(f"release: merging {len(raw)} .profraw into {merged}")
+    r = subprocess.run([profdata(), "merge", "-o", merged, "-f", *raw], cwd=ROOT)
+    if r.returncode:
+        die("llvm-profdata merge failed")
+    return merged
+
+
+def tuned_says(args):
+    """The BUILD.txt lines a tuned build owes whoever reads it next."""
+    says = []
+    if args.cpu:
+        says.append(f"CPU: built for -Ctarget-cpu={args.cpu}; it takes an illegal instruction on older CPUs.")
+    if args.pgo_instrument:
+        says.append("PGO: this build COLLECTS a profile (it is slower); play it, then build --pgo-use.")
+    if args.pgo_use:
+        says.append(
+            f"PGO: trained on the profile in {args.pgo_out or os.path.join(ROOT, 'pgo', 'raw')} "
+            f"(collected at {open(os.path.join(args.pgo_out or os.path.join(ROOT, 'pgo', 'raw'), 'REVISION'), encoding='utf-8').read().strip()}); "
+            "it is a build for the driving that made that profile."
+        )
+    return says
+
+
+def tuned_suffix(args):
+    bits = []
+    if args.cpu:
+        bits.append("cpu-" + args.cpu.replace("x86-64-", ""))
+    if args.pgo_instrument:
+        bits.append("pgo-collect")
+    if args.pgo_use:
+        bits.append("pgo")
+    return ("-" + "-".join(bits)) if bits else ""
+
+
+def build(args, release):
+    flags = remap_flags() + tuned_flags(args)
+    env = dict(os.environ, LARP_BUILD=release, RUSTFLAGS=" ".join(flags))
+    if args.pgo_instrument:
+        # The revision the profile belongs to, written beside the raw files the
+        # instrumented binary will leave there: --pgo-use refuses a mismatch.
+        raw_dir = args.pgo_out or os.path.join(ROOT, "pgo", "raw")
+        os.makedirs(raw_dir, exist_ok=True)
+        with open(os.path.join(raw_dir, "REVISION"), "w", encoding="utf-8") as f:
+            f.write(sh("git", "rev-parse", "--short", "HEAD") + "\n")
+    if (args.pgo_use or args.pgo_instrument) and os.environ.get("LARP_PROFILE") == "harvest":
+        print("release: note, PGO with fat LTO (the harvest profile) is where a bad "
+              "instrumentation build goes wrong; this one uses the release profile")
+    print(f"release: building with LARP_BUILD={release} and {len(env['RUSTFLAGS'].split())} rustflags")
+    r = subprocess.run(
+        ["cargo", "build", "--profile" if os.environ.get("LARP_PROFILE") else "--release",
+         *( [os.environ["LARP_PROFILE"]] if os.environ.get("LARP_PROFILE") else []),
+         "-p", "larp", "--offline"],
+        cwd=ROOT, env=env,
+    )
     if r.returncode:
         die("cargo build failed")
-    return os.path.join(ROOT, "target", "release", "larp.exe")
+    profile = os.environ.get("LARP_PROFILE") or "release"
+    return os.path.join(ROOT, "target", profile, "larp.exe")
 
 
 def replaces_personal(exe, no_patch=False):
@@ -279,7 +386,9 @@ def check_owned_addons(root, bin_):
 
 
 def pack(args, release, exe, build_txt, readme_txt):
-    out = os.path.abspath(os.path.join(ROOT, "..", f"larp-v{release}-windows-{'UPDATE' if args.update_only else 'FULL'}.zip"))
+    out = os.path.abspath(os.path.join(
+        ROOT, "..",
+        f"larp-v{release}-windows-{'UPDATE' if args.update_only else 'FULL'}{tuned_suffix(args)}.zip"))
     bin_ = vendor_root(args)
     if not args.update_only and not bin_:
         die("no working install named by --vendor (or LARP_VENDOR) with D3D12, dlss and fsr; "
@@ -352,6 +461,16 @@ def main():
     ap.add_argument("--update-only", action="store_true", help="layer only, no vendor binaries")
     ap.add_argument("--no-patch", action="store_true", help="fail on a baked machine path instead of overwriting it")
     ap.add_argument("--tag", action="store_true", help="tag the commit v<release> afterwards")
+    ap.add_argument("--cpu", metavar="ARCH",
+                    help="build for one CPU generation, e.g. x86-64-v3 (AVX2, what the other fork's "
+                         "builds use): faster, and an illegal instruction on older CPUs, so BUILD.txt "
+                         "and the zip's name both say which machine it is for")
+    ap.add_argument("--pgo-instrument", action="store_true",
+                    help="build the profile-collecting binary (slower: play it, then build --pgo-use)")
+    ap.add_argument("--pgo-use", action="store_true",
+                    help="build with the profile collected by --pgo-instrument, refusing a profile "
+                         "from another revision or an empty one")
+    ap.add_argument("--pgo-out", metavar="DIR", help="where the profile lives (default pgo/raw)")
     ap.add_argument("--extra", action="append", default=[], metavar="FILE",
                     help="an optional bin file to include beyond upstream's set, e.g. "
 "%(prog)s --extra SDL3.dll; a name or a path, "
@@ -361,7 +480,7 @@ def main():
     release = args.release.lstrip("vV")
     cargo_ver = cargo_version(release)
     set_version(cargo_ver)
-    exe = build(release)
+    exe = build(args, release)
     replaces_personal(exe, args.no_patch)
     base, log, remote = since_base()
     fork = sh("git", "remote", "get-url", "origin", check=False) or "this fork"
@@ -379,6 +498,7 @@ def main():
         f"larp.exe SHA-256: {sha256(exe)}",
         f"Window title shows: LarpCity {release}",
         "Build note: compiled with --remap-path-prefix, no build machine path in the binary.",
+        *tuned_says(args),
         f"Shader Cache Impact: {cache_impact()}",
         "",
         "Commits since the base",

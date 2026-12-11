@@ -138,10 +138,27 @@ with the rest of the state, and the resource binds and clears can follow once th
 pointer they carry is pinned the same way.
 
 ### The queue, with the reason for each
-Three items that were in this queue have landed: **COM pinning** (`e095e377`, section
-above), the **byte-gated blob-writer queue** (`b47d6db3`, `LARP_BLOB_QUEUE_GATE`), and
-**`cardmem::placeline`** (`746bc4a8`, `LARP_PLACE_MOVE`). What is left, in the order
-that pays:
+Six items that were in this queue have landed: **COM pinning** (`e095e377`), the
+**byte-gated blob-writer queue** (`b47d6db3`), **`cardmem::placeline`** (`746bc4a8`), the
+**journal's 64 pieces** (`d7fee6f1`), the **recording-path counters and maps**
+(`eb4670b4`, `25e2fc87` - their v0.4.0 "lock-free recording" family: what was takeable is
+in, and the rest of it was already this tree's), and the **build-configuration plumbing**
+of V-24 (`--cpu`, `--pgo-instrument`, `--pgo-use`). Two of my own defaults were wrong on
+a big machine and are fixed here: the commit brake now measures the machine instead of a
+flat 8 GiB, and the master switch no longer raises a feature that is off because it was
+measured to hurt (`e54b53f3`, `e2198af3`). What is left, in the order that pays:
+
+0. **Measure what is already in.** V-24's four-build comparison (baseline, `v3`, `-pgo`,
+   `harvest`) on one city spin, and the frame-time difference the journal sharding and
+   the deferral bought on this machine - `LARP_JOURNAL_LOCK`'s counters and `thin`'s
+   report say whether either paid. Nothing in the two lists below should outrank that
+   measurement, because every number in this document is someone else's hardware.
+1. **`host::sendprep`** - split one submission at dependency-closed boundaries so the
+   card runs the first group while the CPU prepares the second. Our predicates are all
+   there (`host.rs` `Flight`, `flights_write`, `sends_signal`, the compute-flight
+   ordering, `plan_card_order`); read their `host/sendprep.rs` (756 lines) against our
+   `submit`/`run_list` path. Two things have changed since this item was last priced:
+   `LARP_DEFER_LISTS` is settled enough to build on, and `cardmem::placeline::mover`
 
 1. **`host::sendprep`** - split one submission at dependency-closed boundaries so the
    card runs the first group while the CPU prepares the second. Our predicates are all
@@ -209,6 +226,16 @@ what this environment would do about each.
 ### Shipped, newest first
 | Commit | What went in |
 | --- | --- |
+| (this one) | **V-24's build configuration as flags, not defaults** - `tools/release.py --cpu x86-64-v3`, `--pgo-instrument`, `--pgo-use`: each tuning goes into BUILD.txt *and* the zip's name, `--pgo-use` refuses an empty profile or one stamped at another revision, and the tree is verified to compile for `x86-64-v3`. Their numbers for this class: `+29.2 %` median, `+31.5 %` 1 % low across a release line, `+4.10 fps` / `-0.50 ms` prep for PGO alone. The measurement of ours is the open half of this item |
+| `25e2fc87` | **`passes.rs` per recording thread** - `Counters` padded to a line and cut into 32 shards (their `RECORDING_SHARDS` idea), the barrier and dispatch maps that were one process-wide `Mutex<HashMap>` taken with a hash insert on every dispatch and every barrier, `LAST_SIGNATURE` so `ExecuteIndirect` stops read-locking and walking a list to relearn the same answer, and a move-to-front on the pass lookup. Said in the commit, not hidden: this module is `#[cfg(feature = "diagnostics")]`, so it is the build we tune with that gets honest numbers, not the one that ships |
+| `eb4670b4` | **the draw and dispatch counters in sixteen padded pieces** - `DRAWN` and `DISPATCHED` were one shared `AtomicU64` each, added to on every one of the two to four thousand calls a frame the recording threads write down, from sixteen threads: release-build traffic, and the release-relevant part of their v0.4.0 recording work |
+| `e54b53f3` | **the commit brake measured against the machine, one lane always compiling, the compile-thread sweep off the hold thread** - the three things that made a first screen never end on a 96 GiB / two-GPU PC: an absolute 8 GiB headroom floor (that machine lives at 3 GiB all day, so every pipeline worker parked forever), every worker parking rather than one lane draining, and a sweep that takes the loader lock running on the thread that feeds the title's hold and asks for its progress panel |
+| `e2198af3` | **the master switch no longer raises a measured off** - `MASTER_EXEMPT`: `LARP_VODKA` means "everything harvested", which is the wrong reading for a feature the other fork ships opt-in after measuring multi-second stalls; the listing says which rows the master leaves alone |
+| `75d3a7b8` | **the overlay's "shows and was not copied" fires only when a panel really stopped** - my first version called a present that copies nothing a failure, which is normal (`record_one` returns nothing when the panel's number is unchanged, and the performance panel paints twice a second against sixty presents); three WARNs in a healthy run is worse than no instrumentation |
+| `878f754e`, `b9e9d845` | **say what the pipeline hold is doing, and what the overlay did with a panel** - a `where the batch stands` line every 5 s (`hold`, `waiting`, `made`, `of`, the queue's three lanes), the hold said every 30 s, and the first copy of each place said once: the run that stuck at its first screen had no line in its log that could distinguish a hang from a compile, and neither had any way to tell "no panel on screen" from "no panel ever painted" |
+| `d7fee6f1` | **the journal in sixty-four pieces** - the write-watch journal, its 4 KiB bits and the kernel's reset striped along 64 MiB of title address; the asking that stands in a lock of its own; the asking number global; the answer buffer per thread; `PendingNote` closing the window a guarded write leaves between the guards' lock and the journal, with a bounded wait; the kernel's 30-70 microsecond call and the guards' `VirtualProtect` work out from under the journal's exclusive lock. Kept ours where ours was better: the answer still sized by the reported step with one retry, which their `v0.5.2` does not do |
+| `b897f96e` | **a write-watch report wider than a tracked page names all of it** - a latent corruption bug in my own `LARP_DIRTY_4K` port: bits naming one 4 KiB of a page the kernel reported at 64 KiB tell a refresh to carry 4 KiB of a page whose other 60 KiB the title overwrote, and the stale bytes stay in the picture. Their guard, found by reading their `watch.rs` rather than their changelog |
+| `12fc5f0c` | **a source a script misread in the console's code page is now caught** - `tests/sources_encoding.rs`: every `src` tree decodes as UTF-8 with neither of the signature characters of a CP1252 misdecode, and the `text eol=lf` sources that are the translator's cache key hold no carriage return. `081f8977` had broken the rule written in this document, and only a later script failing to decode the file noticed |
 | `746bc4a8` | **`LARP_PLACE_MOVE`** - a large read-only copy of title memory that the card refused at the moment it was made is offered to the card again once something has read it: their `Mark` state machine (a use that only reads says the card would want these bytes closer; a copy or a fill moving bytes *in* does not), one pass a frame within 64 MiB under the submission lock before any flight is planned, GPU-written copies ended for good, and GPU-owned copies (upload, taken, fed heap, readback, piece) refused twice over. `Ask::who` is kept in plain builds from here, because that distinction is policy and not only reporting |
 | `b47d6db3` | **`LARP_BLOB_QUEUE_GATE`** - the blob writer's queue holds at most an eighth of the commit headroom (16 MiB floor, 256 MiB cap): a pipeline worker that would exceed it waits up to five seconds for room, a title thread's blob is dropped rather than queued, and the offline preparation says so as a count of waiting threads. Their #149 was a cold start exhausting 32 GB of RAM; our queue counted its bytes and bounded nothing |
 | `e095e377` | **COM references for deferred calls** - a call written down for a translate thread that carries one of the title's objects now holds a reference to it until it has run, taken by the stream under the lock that publishes the call and given back through the object's own release; `Call::pinned` is the one place that says which kinds of call carry an object, and its test is the truth table |
@@ -765,6 +792,33 @@ Test `lto = "fat"` + `codegen-units = 1` behind a profile, same binary shape, me
 without AVX2 — if it ever comes in, it comes in as a separate artifact with its own name.
 **Cache:** NONE (no translator input), but every user's binary changes. **Effort:** S (the
 measurement is the work).
+
+**Landed as plumbing (`25e2fc87`'s sibling), not as a default.** `lto = "fat"` +
+`codegen-units = 1` was already `[profile.harvest]` (`8ed9c210`). What `tools/release.py`
+now adds is the rest of their configuration, per invocation and never as a default:
+
+```
+python tools/release.py 0.53 --update-only --cpu x86-64-v3
+python tools/release.py 0.53 --update-only --pgo-instrument     # play that build, then:
+python tools/release.py 0.53 --update-only --pgo-use
+```
+
+Each one puts the tuning in BUILD.txt *and* in the zip's name
+(`larp-v0.53-windows-UPDATE-cpu-v3.zip`, `...-pgo.zip`), because a build that takes an
+illegal instruction on a pre-AVX2 CPU, or one tuned by someone's two-minute drive, must
+not be handed out as the shippable one by a rename. `--pgo-use` refuses an empty profile
+directory and refuses one whose `REVISION` stamp is not this `HEAD`: a profile trained on
+other code tunes for other code, and the failure is invisible in the binary. Verified only
+that the tree *compiles* for `x86-64-v3` (`cargo check` with that `RUSTFLAGS`, clean);
+their claimed numbers for this class of change are `+29.2 %` median and `+31.5 %` 1 % low
+across a release line, with `+4.10 fps` median and `-0.50 ms` CPU prep attributed to PGO
+alone - and those are their builds on their machines, so the measurement below is the
+work, not the flags.
+
+**Still to measure, on one machine, in one session:** baseline `release`, `-cpu v3`,
+`-pgo`, and `-harvest` (fat LTO), on the same city spin, from `frame-report`. If `v3`
+costs nothing and gives frames, the owner's call is whether the fork ships a second
+artifact or moves its floor.
 
 ### V-25 · Comment-insensitive translator source hash
 - **Them:** `shader_cache.rs:70-71` feeds each translator source to the hash with comments

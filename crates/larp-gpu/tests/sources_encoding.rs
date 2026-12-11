@@ -42,8 +42,12 @@ fn crates_dir() -> PathBuf {
 }
 
 /// A Rust source that decodes as UTF-8 and holds none of the characters a CP1252
-/// misdecode writes: `â` and `Ã` are the first bytes of the sequences, and no French
-/// accent has any business in this workspace's code.
+/// misdecode writes: `â` and `Â` are what the first byte of a UTF-8 character above
+/// U+00C0 looks like when it is read in CP1252 - the arrow and the dash this document
+/// argues in, in either of the two orders a misdecode can leave them in (`Â` leads the
+/// two-byte Latin-1 supplements, `â` the three-byte arrows, dashes and quotes) - and
+/// neither belongs in this workspace's code. The prose that legitimately carries them
+/// lives in `locales/*.json`, which Hygiene checks, not this test.
 #[test]
 fn rust_sources_hold_no_console_code_page_damage() {
     let mut checked = 0;
