@@ -2907,6 +2907,26 @@ pub(crate) fn take_indirect() -> u64 {
     INDIRECT.swap(0, std::sync::atomic::Ordering::Relaxed)
 }
 static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// How many pieces the counters of the threads that write command lists down are cut
+/// into. A power of two, so a shard index is a mask rather than a division.
+///
+/// Thirty-two for sixteen recording threads leaves room for the layer's own threads and
+/// the title's, and the number is not a tuning knob: what matters is that two threads
+/// counting calls never share the line the other is adding to.
+pub(crate) const RECORDING_SHARDS: usize = 32;
+
+/// This thread's piece, taken the first time it counts something and never changed.
+/// Asking each time would be a shared line of its own, which is the thing being
+/// removed.
+pub(crate) fn recording_shard() -> usize {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static SHARD: usize = NEXT.fetch_add(1, Relaxed) & (RECORDING_SHARDS - 1);
+    }
+    SHARD.with(|&shard| shard)
+}
+
 fn count_dispatch() {
     if cfg!(feature = "diagnostics") { DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
 }
