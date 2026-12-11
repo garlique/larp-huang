@@ -70,11 +70,29 @@ pub(crate) const BLOCK: u64 = 64 << 20;
 /// tight card is exactly where the next texture may be the one that does not fit.
 const BLOCK_COMPACT: u64 = 32 << 20;
 
-/// The heap size this run cuts its pools' heaps at, chosen once: an override
-/// (`LARP_TEX_BLOCK_MB`, 8 to 256 MiB) or the card's own size.
-fn block_size() -> u64 {
+/// A card with less than this of its own memory gets the compact heaps.
+///
+/// Upstream's measurement, which is why the size of the card matters beside the
+/// tightness of its budget: on a 6 GiB card in a drive, twenty heaps of 64 MiB held
+/// 506 MB of textures and 773 MB of free space, with the card past its budget by
+/// 820 MB. A heap goes back only when it is *empty*, and the title's streamed
+/// textures come and go in pieces of a few megabytes - so half the size leaves half
+/// as much stranded with one texture left in it, and a heap empties twice as soon.
+const SMALL_CARD: u64 = 10 << 30;
+
+/// Whether `dedicated` bytes of the card's own memory (0: unknown) is small enough
+/// that a big heap is more likely to be stranded than to be filled.
+fn small_card(dedicated: u64) -> bool {
+    dedicated != 0 && dedicated < SMALL_CARD
+}
+
+/// The heap size this run cuts its pools' heaps at, chosen once the allocator is
+/// made: an override (`LARP_TEX_BLOCK_MB`, 8 to 256 MiB), or the compact heap for a
+/// card that is small or whose budget is tight, or the allocator's own default.
+fn block_size(dedicated: u64) -> u64 {
     static CHOSEN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *CHOSEN.get_or_init(|| select_block_size(std::env::var("LARP_TEX_BLOCK_MB").ok().as_deref(), crate::cardmem::tight_budget()))
+    let tight = crate::cardmem::tight_budget() || small_card(dedicated);
+    *CHOSEN.get_or_init(|| select_block_size(std::env::var("LARP_TEX_BLOCK_MB").ok().as_deref(), tight))
 }
 
 /// The choice, apart from the environment and the card: an override inside the
@@ -89,10 +107,15 @@ fn select_block_size(override_mb: Option<&str>, tight_budget: bool) -> u64 {
     if tight_budget { BLOCK_COMPACT } else { BLOCK }
 }
 
-/// The heap size the pools are actually cut at (the default, until the
-/// allocator is made).
+/// The heap size the pools are actually cut at. Asked before the allocator is made
+/// only by reports, which is why it can answer without the card: the default, until
+/// [`allocator`] has looked at it.
 pub(crate) fn block() -> u64 {
-    block_size()
+    ALLOCATOR
+        .get()
+        .and_then(|a| a.as_ref())
+        .map(|a| a.block)
+        .unwrap_or(BLOCK)
 }
 
 /// The allocator and its pools (the shim's `Heaps`), kept for the run, with the
@@ -119,8 +142,9 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                 (|| -> windows::core::Result<Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
+                    let dedicated = adapter.GetDesc().map_or(0, |d| d.DedicatedVideoMemory as u64);
                     let mut allocator = std::ptr::null_mut();
-                    let block = block_size();
+                    let block = block_size(dedicated);
                     larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, &mut allocator).ok()?;
                     Ok(Allocator { raw: allocator, block })
                 })()
@@ -228,7 +252,7 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
 
 #[cfg(test)]
 mod tests {
-    use super::{select_block_size, BLOCK, BLOCK_COMPACT};
+    use super::{select_block_size, small_card, BLOCK, BLOCK_COMPACT, SMALL_CARD};
 
     /// The heap size the pools are cut at: the card's own choice, and an
     /// override only when it is a size the allocator is sane at. A mistyped or
@@ -246,5 +270,18 @@ mod tests {
         assert_eq!(select_block_size(Some("1024"), false), BLOCK, "over it: the card's choice");
         assert_eq!(select_block_size(Some(""), true), BLOCK_COMPACT, "empty is no override");
         assert_eq!(select_block_size(Some("sixty-four"), false), BLOCK, "not a number is no override");
+    }
+
+    /// Which cards are small enough that a big heap is more likely stranded than
+    /// filled - upstream's threshold, kept as a second trigger beside this tree's
+    /// tight-budget one, because a 6 GiB card with a generous budget still strands
+    /// three quarters of a heap with one texture left in it.
+    #[test]
+    fn a_card_under_ten_gigabytes_of_its_own_gets_the_compact_heaps() {
+        assert!(small_card(6 << 30) && small_card(8 << 30), "6 and 8 GiB cards");
+        assert!(!small_card(SMALL_CARD) && !small_card(12 << 30), "10 GiB and up");
+        assert!(!small_card(0), "a card whose memory cannot be read is left at the default");
+        assert_eq!(select_block_size(None, small_card(6 << 30)), BLOCK_COMPACT);
+        assert_eq!(select_block_size(None, small_card(24 << 30)), BLOCK);
     }
 }

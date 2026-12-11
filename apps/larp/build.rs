@@ -248,11 +248,15 @@ fn replacements() {
     std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
     let mut include = None;
     shader_inputs(&shaders, &mut include);
-    // The compiler is an input like an include: an output older than the
-    // compiler is rebuilt, so a dxc update does not keep stale DXIL.
+    // The compiler and this script are inputs like an include: an output older than
+    // either is rebuilt, so a dxc update - or a change to the flags compiled with,
+    // which lives here - does not keep stale DXIL. (The per-container flags record
+    // below catches the same thing from the other end; this is upstream's, and it is
+    // what makes editing a flag here rebuild by itself.)
     if compiler.is_file() {
         include = include.max(modified(&compiler));
     }
+    include = include.max(modified(&Path::new(env!("CARGO_MANIFEST_DIR")).join("build.rs")));
     // Whether this build wants the replacements' per-wave counters, and where
     // the flags every kept container was compiled with are recorded. The
     // record is beside the replacement folder, not in it: a package ships the

@@ -40,6 +40,11 @@ pub(crate) fn dxc_args(profile: &str, opt: &str, heap_size: Option<u32>, counts:
         "main".to_string(),
         "-HV".to_string(),
         "2021".to_string(),
+        // Upstream's: the cs_6_6 replacements use `float16_t`, and dxc only lets them
+        // with the flag on - without it a program that asks for native 16-bit comes out
+        // with the wide arithmetic instead. `shader_replace` reads the SFI0 feature bit
+        // dxc sets for it, so a container built either way is at least recognised.
+        "-enable-16bit-types".to_string(),
         opt.to_string(),
         "-Qstrip_reflect".to_string(),
         "-Qstrip_debug".to_string(),
