@@ -217,6 +217,11 @@ pub fn run(
     larp_hle::modules::placement::start();
     // The settings file before the hooks that read it.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
+    // A new install: the recommended settings for this PC are offered once
+    // (asked, never applied unasked).
+    if execute {
+        larp_hle::settings::recommend::offer();
+    }
     if let Some(res) = larp_hle::settings::requested_resolution() {
         let series_s = matches!(console, Console::SeriesS);
         if uses_native_ultrawide(res) {
@@ -285,9 +290,25 @@ pub fn run(
     crate::hooks::rt_ultra(&hash, image.base());
     crate::hooks::lod_scale(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
+    // The vignette switch (F10), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::screenfx::install(&hash, image.base()) };
+    // The gameplay camera's field of view (F10), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::fov::install(&hash, image.base()) };
     crate::hooks::rain_height_range(&hash, image.base());
     // The title's weather, stuck by a forced-weather lock that never clears (retail
     // 1.0.2.1 only), released before any title thread runs (sov87's fix, GPL-3.0-or-later).
+    //
+    // This is the fork's own implementation, and it is the one this build runs.
+    // `larp_hle::weather` (upstream's `weather_fix`) fixes the same three things a
+    // different way, and it hooks the same entry: its `WEATHER_UPDATE` and our
+    // `Weather::update_dynamic` are both title+0x2370f50 with the same five prologue
+    // bytes (`56 48 83 EC 50`). Two detours on one entry point cannot both run, so
+    // exactly one of the two is installed here. Which one this fork ships is the
+    // owner's call - `docs/vodka-harvest.md` already records the default as fork
+    // policy rather than something to copy - so until that call is made this fork
+    // runs what it ran before the merge, and upstream's module is never installed.
     crate::weather::install(&hash, image.base());
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
