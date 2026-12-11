@@ -4,6 +4,14 @@ The title's weather can stay on one preset (usually clear and sunny), and its se
 winter, for a whole playthrough. It is the title's own behaviour, on the consoles as here, and the layer does not
 cause it. The `weather_fix` option puts three things right. It is **off by default** and experimental.
 
+**In this fork, the fix that runs is a different one.** Everything below describes upstream's
+`larp_hle::weather` (one hook, opt-in). This build installs its own weather fix instead,
+`apps/larp/src/weather.rs` (ten detours and a three-byte patch, on by default on retail 1.0.2.1,
+`LARP_WEATHER_FIX=0` to disable), and never calls `larp_hle::weather::install`: the two fixes hook
+the same entry, title+0x2370f50, and only one detour can sit there. So `weather_fix` and the F10
+*Weather fix* row do nothing here - use `LARP_WEATHER_FIX`. Which implementation this fork ships is
+decided, not open.
+
 ## Turning it on
 
 - `F10` → *Weather fix* → on (Classic: the Picture page; New Look: Display → Weather), then restart the game, or

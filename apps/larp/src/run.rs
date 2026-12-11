@@ -305,10 +305,11 @@ pub fn run(
     // different way, and it hooks the same entry: its `WEATHER_UPDATE` and our
     // `Weather::update_dynamic` are both title+0x2370f50 with the same five prologue
     // bytes (`56 48 83 EC 50`). Two detours on one entry point cannot both run, so
-    // exactly one of the two is installed here. Which one this fork ships is the
-    // owner's call - `docs/vodka-harvest.md` already records the default as fork
-    // policy rather than something to copy - so until that call is made this fork
-    // runs what it ran before the merge, and upstream's module is never installed.
+    // exactly one of the two is installed here, and the owner's call is made: this
+    // fork ships its own, and upstream's module is never installed. Whoever merges
+    // upstream's weather work next keeps this line as it is or replaces this call
+    // with theirs, and never adds a second install (docs/weather.md says which one
+    // a build runs, and the fork's default is policy, not something to copy).
     crate::weather::install(&hash, image.base());
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
