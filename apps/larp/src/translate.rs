@@ -584,6 +584,23 @@ fn check(
     if t.list && shader.root_srvs.contains(&emit::SLOT_SHIFTS) {
         t.lines.push(format!("{}  adds raw view shifts (t253)", label()));
     }
+    // What the program's own console sampler words ask for, decoded as the host will
+    // declare them: the anisotropy ratio is the number of texture taps per pixel, so
+    // this is the line that says whether a hot pass is asking for 8x or 16x on
+    // geometry that covers the screen. `LARP_MAX_ANISO` caps what is declared.
+    if t.list && !shader.static_samplers.is_empty() {
+        let words: Vec<String> = shader
+            .static_samplers
+            .iter()
+            .map(|d| {
+                format!(
+                    "aniso {} filter {:#x} addr {:?} lod {:.2}..{:.2} bias {:+.2}",
+                    d.max_anisotropy, d.filter, d.address, d.min_lod, d.max_lod, d.mip_lod_bias
+                )
+            })
+            .collect();
+        t.lines.push(format!("{}  immediate samplers: {}", label(), words.join("; ")));
+    }
     // `LARP_EMIT_DUMP` with `--list`: every emitted shader as a file.
     if t.list
         && let Ok(dir) = std::env::var("LARP_EMIT_DUMP")

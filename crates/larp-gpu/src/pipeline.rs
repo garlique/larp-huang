@@ -97,6 +97,63 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     shader_hashed(stage, bytes, blake3::hash(bytes))
 }
 
+/// Whether `LARP_PROGRAM_DUMP` names this program (`*` names every one).
+fn dump_wanted(names: &[String], hash: &str) -> bool {
+    names.iter().any(|n| n == "*" || n.eq_ignore_ascii_case(hash))
+}
+
+/// `LARP_PROGRAM_DUMP` - the programs a frame report named, written out to study.
+///
+/// The card's time by what ran names a hot program by the same 16 hex this layer
+/// names a replacement with, but there was no way to get at the program itself
+/// short of walking the title's archives and hashing every program in them. The
+/// bytes are already in this process: every `Shader` holds its console container.
+/// So naming the hashes writes each container once to `LARP_PROGRAM_DUMP_DIR` as
+/// `<hash>.<stage>.container`, which `larp shader-info --disasm` decodes.
+///
+/// Unset, the only cost is one cached read per program this layer makes - and it is
+/// a read of a `OnceLock`, on a path that already takes a process mutex.
+fn dump_program(hash: &str, stage: &str, bytes: &[u8]) {
+    static WANT: OnceLock<Option<(String, Vec<String>)>> = OnceLock::new();
+    let Some((dir, names)) = WANT
+        .get_or_init(|| {
+            let asked = std::env::var("LARP_PROGRAM_DUMP").ok()?;
+            let names: Vec<String> = asked
+                .split(',')
+                .map(|n| n.trim().to_ascii_lowercase())
+                .filter(|n| !n.is_empty())
+                .collect();
+            if names.is_empty() {
+                return None;
+            }
+            let Ok(dir) = std::env::var("LARP_PROGRAM_DUMP_DIR") else {
+                tracing::warn!(
+                    names = names.len(),
+                    "program dump: LARP_PROGRAM_DUMP names programs to write but LARP_PROGRAM_DUMP_DIR is not set; nothing written"
+                );
+                return None;
+            };
+            if let Err(e) = std::fs::create_dir_all(&dir) {
+                tracing::warn!(dir, error = %e, "program dump: the folder cannot be made; nothing written");
+                return None;
+            }
+            tracing::info!(dir, wanted = %names.join(","), "program dump: writing the named programs' console containers as they are made");
+            Some((dir, names))
+        })
+        .clone()
+    else {
+        return;
+    };
+    if !dump_wanted(&names, hash) {
+        return;
+    }
+    let path = format!("{dir}/{hash}.{stage}.container");
+    match std::fs::write(&path, bytes) {
+        Ok(()) => tracing::info!(path, hash, stage, bytes = bytes.len(), "program dump: written"),
+        Err(e) => tracing::warn!(path, error = %e, "program dump: could not be written"),
+    }
+}
+
 /// `full` was computed from these bytes, not from a pipeline's short recorded name.
 fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<Shader> {
     let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
@@ -106,9 +163,13 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
         .or_insert_with(|| {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            let hash = full.to_hex()[..16].to_owned();
+            // Once per program this layer has never seen, which is where a dump
+            // belongs: the bytes are here and they are here once.
+            dump_program(&hash, stage, bytes);
             Arc::new(Shader {
                 stage,
-                hash: full.to_hex()[..16].to_owned(),
+                hash,
                 container: bytes.to_vec(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
@@ -1143,6 +1204,29 @@ pub(crate) fn live_quads_report() {
         LIVE_QUADS[0].load(Relaxed),
         LIVE_QUADS[1].load(Relaxed)
     );
+}
+
+#[cfg(test)]
+mod dump_tests {
+    use super::dump_wanted;
+
+    /// `LARP_PROGRAM_DUMP` names programs by the 16 hex a frame report printed, in
+    /// whatever case it was typed, and `*` is the answer someone reaches for when
+    /// the report named the wrong pass. A name that matches nothing must not write
+    /// the 80,000 programs of a whole game.
+    #[test]
+    fn the_dump_names_programs_by_the_hash_a_report_printed() {
+        let names: Vec<String> = "d9fcb8a4425fc59b, 43FC2AF1F70920F1"
+            .split(',')
+            .map(|n| n.trim().to_ascii_lowercase())
+            .filter(|n| !n.is_empty())
+            .collect();
+        assert_eq!(names.len(), 2, "the space after a comma is not part of a name");
+        assert!(dump_wanted(&names, "d9fcb8a4425fc59b"), "named: written");
+        assert!(dump_wanted(&names, "43fc2af1f70920f1"), "and in whatever case it was typed");
+        assert!(!dump_wanted(&names, "adc5c689b0552cc2"), "not named: not written");
+        assert!(dump_wanted(&["*".to_owned()], "adc5c689b0552cc2"), "and * names every program");
+    }
 }
 
 #[cfg(test)]

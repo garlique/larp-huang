@@ -1211,6 +1211,8 @@ extern "system" fn present(
     // still held a submission at a present" (once).
     release_held_at_present(crate::host::late());
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    // The draw census keeps its own window of these frames (LARP_DRAW_STAT).
+    crate::drawstat::present(frame);
     if cfg!(feature = "diagnostics") && frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
         let (drawn, dispatched) = {

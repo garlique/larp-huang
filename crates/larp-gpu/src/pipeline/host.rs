@@ -841,6 +841,9 @@ impl HostPipeline {
             }
             places.extend(super::samplers::places(&host.device, &t.static_samplers));
             for (n, s) in t.static_samplers.iter().enumerate() {
+                // Counted as declared, so a window can say what the title asked its
+                // samplers to filter at, and under which ceiling (`LARP_MAX_ANISO`).
+                crate::drawstat::aniso(s.max_anisotropy);
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
                     Filter: D3D12_FILTER(s.filter as i32),
                     AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
@@ -958,12 +961,60 @@ impl HostPipeline {
         // The variant's sample mask: all enabled, the quad mask in its place.
         let sample_mask = if quad { u32::MAX } else { g.sample_mask };
         let state = if quad { format!("{} quad mask", g.describe()) } else { g.describe() };
+        // What the driver is about to be told about depth and blending, reported to
+        // the draw census (LARP_DRAW_STAT) on **both** the mesh and the graphics
+        // path - the hot foliage programs are mesh+pixel, and a record on the
+        // graphics description alone says nothing about them. The question the
+        // visibility-4 frame turns on is whether a covered pixel can be rejected
+        // before it is shaded, and these are the bits that answer it. It is recorded
+        // here, before the blob decision, so a pipeline taken from disk reports the
+        // same facts as one just compiled.
+        if crate::drawstat::on() {
+            let blend = host_blend(&g.blend, &g.targets);
+            let rt = &blend.RenderTarget[0];
+            let reads_rt = [
+                D3D12_BLEND_DEST_COLOR,
+                D3D12_BLEND_INV_DEST_COLOR,
+                D3D12_BLEND_DEST_ALPHA,
+                D3D12_BLEND_INV_DEST_ALPHA,
+            ]
+            .into_iter()
+            .any(|f| rt.SrcBlend == f || rt.DestBlend == f);
+            let wrote_colour =
+                (0..g.targets.NumRenderTargets.min(8) as usize).any(|i| g.targets.RTFormats[i] != DXGI_FORMAT_UNKNOWN);
+            crate::drawstat::pso_state(
+                &format!("{shaders:?}"),
+                crate::drawstat::state_code(
+                    g.depth.DepthEnable.as_bool(),
+                    g.depth.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL,
+                    g.depth.DepthFunc.0 as u32,
+                    g.depth.StencilEnable.as_bool(),
+                    depth_bounds,
+                    reads_rt,
+                    blend.AlphaToCoverageEnable.as_bool(),
+                    g.depth_format == DXGI_FORMAT_UNKNOWN,
+                    wrote_colour,
+                ),
+            );
+        }
         if mesh.is_some() {
             // "triangles": the stream names its topology (`mesh_pipeline`).
             let name = super::blobs::name("mesh triangles", &root_blob, &[dxil(0), dxil(1)], &state);
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
+            // Reported here rather than inside `mesh_pipeline`: the key the census
+            // looks pipelines up by is the shader-list name, and the only name in
+            // scope in that function is the blob's - which is why a first version of
+            // this reported every vertex+pixel pipeline and silently no mesh one.
+            if crate::drawstat::on() {
+                crate::drawstat::pso_targets(
+                    &format!("{shaders:?}"),
+                    &g.targets.RTFormats,
+                    g.depth_format,
+                    g.depth.DepthFunc.0,
+                );
+            }
             let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
                 Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
@@ -1039,6 +1090,17 @@ impl HostPipeline {
             SampleDesc: g.samples,
             ..Default::default()
         };
+        // The truth about this pipeline, at the moment it is handed over: the
+        // effective depth function and the render targets it writes. The frame
+        // report's cost for a program and this line have to be read together.
+        if crate::drawstat::on() {
+            crate::drawstat::pso_targets(
+                &format!("{shaders:?}"),
+                &desc.RTVFormats,
+                desc.DSVFormat,
+                desc.DepthStencilState.DepthFunc.0,
+            );
+        }
         // A pipeline with the geometry stage has a name of its own on
         // disk; the others keep theirs.
         let name = |gs: Option<&Vec<u8>>| match gs {

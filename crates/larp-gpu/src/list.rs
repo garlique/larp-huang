@@ -2828,6 +2828,7 @@ mod state {
     ) {
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
+        crate::drawstat::call(crate::drawstat::Kind::Draw, u64::from(instances));
         if crate::list::defer(
             this,
             crate::list::thin::Call::Draw { vertices, instances, first, first_instance },
@@ -2841,6 +2842,7 @@ mod state {
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
         let _zone = larp_tracy::zone_fine!("list: dispatch");
         super::count_dispatch();
+        crate::drawstat::call(crate::drawstat::Kind::Dispatch, 0);
         if crate::list::defer(this, crate::list::thin::Call::Dispatch { x, y, z, threads: false }) {
             return;
         }
@@ -2849,6 +2851,7 @@ mod state {
     /// `DispatchX`; `threads`: x, y and z count threads.
     pub(super) fn dispatch_x(this: This, x: u32, y: u32, z: u32, threads: bool) {
         super::count_dispatch();
+        crate::drawstat::call(crate::drawstat::Kind::Dispatch, 0);
         if crate::list::defer(this, crate::list::thin::Call::Dispatch { x, y, z, threads }) {
             return;
         }
@@ -2859,6 +2862,7 @@ mod state {
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
         let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
         super::count_draw();
+        crate::drawstat::call(crate::drawstat::Kind::Mesh, u64::from(x));
         // (The console takes one group count only, so a call that names another y or z
         // stays on the inline path, where the warning below is said for it.)
         if y * z == 1 && crate::list::defer(this, crate::list::thin::Call::DispatchMesh { x }) {
@@ -2882,6 +2886,7 @@ mod state {
     ) {
         let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
         super::count_draw();
+        crate::drawstat::call(crate::drawstat::Kind::Mesh, u64::from(x));
         // (An indirect one is dropped either way, and the warning says so: only a
         // plain group count is worth writing down.)
         if indirect == 0 && crate::list::defer(this, crate::list::thin::Call::DispatchMesh { x }) {
@@ -2904,6 +2909,7 @@ mod state {
     ) {
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
+        crate::drawstat::call(crate::drawstat::Kind::DrawIndexed, u64::from(instances));
         if crate::list::defer(
             this,
             crate::list::thin::Call::DrawIndexed { indices, instances, first, base, first_instance },
@@ -2943,7 +2949,9 @@ extern "system" fn execute_indirect(
 ) {
     let _zone = larp_tracy::zone_fine!("list: ExecuteIndirect");
     count_draw();
+    crate::drawstat::call(crate::drawstat::Kind::Indirect, u64::from(max));
     let Some((stride, args)) = crate::signature::layout(signature) else {
+        crate::drawstat::indirect_dropped();
         return;
     };
     let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
@@ -3024,6 +3032,15 @@ static DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 pub(crate) fn take_counts() -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
     (DRAWS.swap(0, Relaxed), DISPATCHES.swap(0, Relaxed))
+}
+
+/// What the deferred streams' pool ran since it was last asked: chunks
+/// claimed, calls translated, the workers' microseconds and how many of them
+/// there are ([`thin_pool::worked_since_line`], which this hands out because the
+/// pool is this module's own). Read by [`crate::drawstat`] beside its own counts,
+/// and it empties what it reads: whoever asks first owns that span.
+pub(crate) fn thin_work() -> (u64, u64, u64, usize) {
+    thin_pool::worked_since_line()
 }
 
 /// A GPU wait for a memory value: the list's commands after it run when

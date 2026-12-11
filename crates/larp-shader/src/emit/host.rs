@@ -375,6 +375,10 @@ impl Host {
             desc.DSVFormat = DXGI_FORMAT_D32_FLOAT;
             desc.DepthStencilState.DepthEnable = true.into();
             desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+            // `ALWAYS`, because the program writes its own depth and a test would
+            // run against the interpolated one. Measured, and load-bearing: making
+            // these `LESS_EQUAL` changed nothing at frame rate and drew light glows
+            // over the geometry occluding them (docs/visibility-four-frame.md).
             desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
         }
         if outputs.iter().any(|o| o.kind == 20) {

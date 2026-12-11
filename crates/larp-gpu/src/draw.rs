@@ -394,6 +394,10 @@ pub(crate) struct State {
     /// The bound targets as one number, for the zones of the card's time
     /// (`crate::cardzones::mark`): another set, another zone.
     targets_key: u64,
+    /// What this state's tables last rested on, folded to one number, for the
+    /// census's count of how many binds repeat it (`crate::drawstat::memo`). Zero
+    /// until the first bind.
+    tables_key: u64,
     /// What the bound depth view needs of its texture ([`depth_state`]):
     /// `DEPTH_WRITE` or `DEPTH_READ`.
     depth_state: u32,
@@ -456,6 +460,10 @@ pub(crate) struct State {
     #[cfg(feature = "diagnostics")]
     views: Views,
     /// What the host list has: pipeline, root signature, heaps.
+    /// The last indirect execution on this list, so the next one can be asked
+    /// whether it could have been part of the same host call. See
+    /// [`indirect_merges`] and [`crate::drawstat::indirect_run`].
+    last_indirect: Option<LastIndirect>,
     host_pipeline: usize,
     /// Graphics, compute.
     host_roots: [usize; 2],
@@ -2742,6 +2750,8 @@ impl State {
             targets,
             depth,
             targets_key,
+            tables_key,
+            last_indirect,
             depth_state,
             targets_noted,
             topology,
@@ -2805,7 +2815,11 @@ impl State {
         *index = IndexView::default();
         targets.reuse();
         *depth = 0;
+        *last_indirect = None;
         *targets_key = 0;
+        // A state taken back from a list knows nothing about the tables of the
+        // next one: the census must not read a recycled state as a repeat.
+        *tables_key = 0;
         *depth_state = 0;
         *targets_noted = None;
         *topology = 0;
@@ -3330,6 +3344,9 @@ impl State {
         base_rate: u32,
         combiners: Option<[u32; 2]>,
     ) {
+        // Counted at the door, before the decision, so the census can say what
+        // dropping these (`LARP_VRS` off) throws away (`crate::drawstat`).
+        crate::drawstat::shading_rate(false);
         if !crate::vrs::active() {
             return;
         }
@@ -3344,6 +3361,7 @@ impl State {
         list: &HostList,
         resource: crate::object::This,
     ) {
+        crate::drawstat::shading_rate(!resource.is_null());
         if !crate::vrs::active() {
             return;
         }
@@ -3620,14 +3638,20 @@ impl State {
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+        // Timed by its three parts, and counted, when the draw census is on
+        // (`LARP_DRAW_STAT`): this is the per-draw cost a density setting multiplies.
+        let census = crate::drawstat::Timing::start();
         if crate::pipeline::is_skipped(self.pipeline as This) {
+            census.finish(crate::drawstat::Part::Bind, false, 0, "");
             return false;
         }
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            census.finish(crate::drawstat::Part::Bind, false, 0, "");
             return false;
         };
         if p.compute || p.mesh != mesh {
             once!(mesh, "draw: a draw or mesh dispatch with another kind of pipeline is dropped");
+            census.finish(crate::drawstat::Part::Bind, false, 0, "");
             return false;
         }
         if p.rects && self.topology != RECTANGLES {
@@ -3635,13 +3659,21 @@ impl State {
             once!("rectangle pipeline: drawn with another topology");
         }
         let p = self.quad_pipeline(p);
+        // The census's identity for the pipeline of this draw: its address, stable
+        // for the run, with its name kept for the report (`crate::drawstat`).
+        let (pipe, name) = (p as *const HostPipeline as usize, p.name.as_str());
         if !self.bind(list, p, false) {
+            census.finish(crate::drawstat::Part::Bind, false, pipe, name);
             return false;
         }
+        let census = census.after_bind();
         if !self.input_buffers(list, p.slots, indexed) {
+            census.finish(crate::drawstat::Part::Inputs, false, pipe, name);
             return false;
         }
+        let census = census.after_inputs();
         self.targets_used(list);
+        census.finish(crate::drawstat::Part::Targets, true, pipe, name);
         #[cfg(feature = "diagnostics")]
         {
             use std::hash::{Hash, Hasher};
@@ -3676,6 +3708,10 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         INPUT_SETS[usize::from(vertex_stands && index_stands)].fetch_add(1, Ordering::Relaxed);
+        // The same question in the shipped build: was this draw's input state found
+        // standing, or set again from the title's memory, with the lookups, views and
+        // copies' refreshes that going again costs (`LARP_DRAW_STAT`).
+        crate::drawstat::inputs(vertex_stands && index_stands);
         if !vertex_stands {
             self.input_vertex = None;
             self.input_copies.retain(|c| c.0);
@@ -3806,6 +3842,10 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
+        // The bind is what a dense frame multiplies, so the census can open it up
+        // as well (`LARP_DRAW_STAT=2`). Below that level this holds nothing and
+        // takes no clock, and its drop writes nothing.
+        let mut parts = crate::drawstat::BindParts::start();
         // Scope thread-local weak shadow lookups (`descriptor::host::find_in_list`)
         // to this list while binding this draw/dispatch (zero TLS traffic when off).
         let _memo = crate::descriptor::host::copy_memo()
@@ -3867,9 +3907,38 @@ impl State {
             list.keep(&p.pso);
             list.keep(&p.root);
         }
+        parts.lap(crate::drawstat::BindPart::Pre);
+        // The ceiling of a tables memo, counted and not acted on
+        // (`crate::drawstat::memo`): does this bind rest its tables on the same
+        // ground the previous bind on this state did? The ground is the layer's own
+        // notion of nothing having moved - the host pipeline, the list's refreshes,
+        // the descriptor stage's sequence, the frame, the bound view heap, and the
+        // addresses of the tables these stages read. Counting it costs a handful of
+        // array reads and one compare, and it is what decides whether memoing the
+        // tables block is worth its risk at all.
+        if crate::drawstat::on() {
+            let (refresh_a, refresh_b) = list.refresh_key();
+            let mut key = (p.pso.as_raw() as usize as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ list.id().wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+                ^ crate::descriptor::stage::seq()
+                ^ crate::frame::current().rotate_left(23)
+                ^ refresh_a.rotate_left(11)
+                ^ refresh_b.rotate_left(41)
+                ^ (self.heaps[0] as u64).rotate_left(31);
+            for stage in &p.stages {
+                for table in &stage.plan.tables {
+                    if let Some(&Root::Table(at)) = self.roots_ref(compute).get(usize::from(table.slot)) {
+                        key = key.rotate_left(7) ^ at.wrapping_mul(0x1000_0000_01B3);
+                    }
+                }
+            }
+            crate::drawstat::memo(key == self.tables_key);
+            self.tables_key = key;
+        }
         for stage in &p.stages {
             let t = stage.translated();
             let plan = &stage.plan;
+            parts.stage();
             // Diagnostics, with the fed heap's check: what the stage's roots
             // and tables ask of the fed heap is this program's.
             #[cfg(feature = "diagnostics")]
@@ -3915,6 +3984,7 @@ impl State {
                 self.sampler_tables(list, &plan.table_used, compute);
                 None
             };
+            parts.lap(crate::drawstat::BindPart::Tables);
             #[cfg(feature = "diagnostics")]
             crate::nullviews::end(stage.shader.stage, &stage.shader.hash);
             STORES.set(true);
@@ -3942,6 +4012,7 @@ impl State {
             } else {
                 None
             };
+            parts.lap(crate::drawstat::BindPart::Memory);
             if let Some((param, dwords)) = stage.user_data {
                 let mut values = std::mem::take(&mut self.scratch.values);
                 values.clear();
@@ -3971,6 +4042,7 @@ impl State {
                 unsafe { self.sent.constants(list, compute, param, &values) };
                 self.scratch.values = values;
             }
+            parts.lap(crate::drawstat::BindPart::User);
             // The layer's constants (`crate::tonemap`), where the stage's
             // replacement binds them.
             if let Some(param) = stage.layer_constants {
@@ -4122,6 +4194,7 @@ impl State {
                 #[cfg(feature = "diagnostics")]
                 crate::nullviews::root_made(stage.shader.stage, &stage.shader.hash);
             }
+            parts.lap(crate::drawstat::BindPart::Sets);
         }
         #[cfg(feature = "diagnostics")]
         if CAST_USE.with_borrow(|c| c.both) {
@@ -5821,6 +5894,11 @@ impl State {
         // loaded: a count that moves after this is found moved at the next
         // bind.
         let now = {
+            // Timed on its own at LARP_DRAW_STAT=2: this block is paid once per
+            // call rather than once per table, so if it matters the fix is to
+            // hoist it, which is a different change from making the walk cheaper
+            // (`crate::drawstat::SeenTime`).
+            let _seen_watch = crate::drawstat::SeenTime::start();
             let moved = crate::descriptor::stage::moved();
             self.seen.refreshes_now(list);
             self.seen.textures_now(list);
@@ -7370,6 +7448,46 @@ impl State {
     }
 }
 
+/// What one indirect execution asked for, in the form the next one is compared
+/// against.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LastIndirect {
+    /// The title pipeline bound, so a run never spans a pipeline change.
+    pipeline: usize,
+    kind: u32,
+    stride: u32,
+    /// The title address just past the records that call executed.
+    next: u64,
+    /// Whether it named no count for the GPU to read: a run of records whose
+    /// counts each come from their own address cannot be one host call.
+    free_of_counter: bool,
+}
+
+/// Whether an indirect execution could have been part of the one before it: same
+/// pipeline, same record layout, its records starting exactly where the previous
+/// ones ended, and neither naming a count of its own.
+///
+/// This asks a narrower question than "may they be merged": two calls with nothing
+/// between them also need no *other* recorded call to intervene, which is not
+/// visible from here. So the count this feeds is the ceiling of what coalescing
+/// could collapse, not a promise - which is precisely why it is measured before
+/// anything is built.
+fn indirect_merges(
+    prev: &LastIndirect,
+    pipeline: usize,
+    kind: u32,
+    stride: u32,
+    arguments: u64,
+    no_counter: bool,
+) -> bool {
+    prev.pipeline == pipeline
+        && prev.kind == kind
+        && prev.stride == stride
+        && prev.next == arguments
+        && prev.free_of_counter
+        && no_counter
+}
+
 impl State {
     /// Indirect execution of a one-argument signature of `kind` (PC
     /// numbering: 0 draw, 1 indexed draw, 2 dispatch, 10 mesh dispatch) with
@@ -7550,6 +7668,23 @@ impl State {
             // scratch buffer, or in the host copy itself.
             (bounded, at)
         };
+        // The ceiling of coalescing, counted and nothing else: could this call
+        // have ridden on the previous one's host `ExecuteIndirect`? ~10,000 calls a
+        // frame carry one record each, each rebinding a signature of its own; if
+        // most of them are contiguous runs of the same pipeline, one host call per
+        // run is the cost that comes back. Nothing below changes what is issued.
+        let mergeable = self
+            .last_indirect
+            .is_some_and(|l| indirect_merges(&l, self.pipeline as usize, kind, stride, arguments, count.is_none()));
+        crate::drawstat::indirect_run(mergeable, count.is_some());
+        self.last_indirect = Some(LastIndirect {
+            pipeline: self.pipeline as usize,
+            kind,
+            stride,
+            next: arguments + len,
+            free_of_counter: count.is_none(),
+        });
+
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
             MESH => self.prepare_for(list, false, true),
@@ -9456,4 +9591,30 @@ fn indirect_compute_drop_records_the_list_and_its_roots() {
         roots[0].contains(&format!("{:#x}", &list as *const _ as usize)),
         "{capture}"
     );
+}
+
+#[cfg(test)]
+mod indirect_merge_tests {
+    use super::{indirect_merges, LastIndirect};
+
+    /// The three ways a run ends - another pipeline, a gap in the records, a
+    /// count of its own - and the one way it continues. If the count this feeds
+    /// (`LARP_DRAW_STAT`'s `indirect_could_merge_pct`) is going to be trusted to
+    /// justify a coalescer, the predicate behind it cannot be loose.
+    #[test]
+    fn a_run_continues_only_down_contiguous_records_of_the_same_request() {
+        let prev = LastIndirect { pipeline: 7, kind: 1, stride: 20, next: 1_000, free_of_counter: true };
+        let on = |p: usize, k: u32, s: u32, at: u64, no_count: bool| indirect_merges(&prev, p, k, s, at, no_count);
+        assert!(on(7, 1, 20, 1_000, true), "same pipeline, records immediately after, no count");
+        assert!(!on(8, 1, 20, 1_000, true), "another pipeline ends the run");
+        assert!(!on(7, 2, 20, 1_000, true), "another record kind ends it");
+        assert!(!on(7, 1, 32, 1_000, true), "another stride ends it");
+        assert!(!on(7, 1, 20, 1_020, true), "a gap in the records ends it");
+        assert!(!on(7, 1, 20, 1_000, false), "a count of its own ends it");
+        let counted = LastIndirect { pipeline: 7, kind: 1, stride: 20, next: 1_000, free_of_counter: false };
+        assert!(
+            !indirect_merges(&counted, 7, 1, 20, 1_000, true),
+            "and a run that started on a counted call stays unmergeable"
+        );
+    }
 }

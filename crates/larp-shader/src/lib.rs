@@ -127,6 +127,11 @@ pub fn aux_sources() -> &'static [&'static str] {
     ]
 }
 
+
+
+
+
+
 /// The switches the translation of a shader reads (`LARP_...`): part of
 /// what a kept translation was made with.
 pub const SWITCHES: &[&str] = &[
