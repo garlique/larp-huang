@@ -147,18 +147,69 @@ pub(crate) enum Call {
     },
 }
 
-/// Whether list calls are written down at all.
+mod adapt;
+
+/// `LARP_DEFER_LISTS=auto`: written down either way, with [`adapt`] deciding each
+/// second whether our threads or the title's translate what is handed over.
+static AUTO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether our threads translate now: always true unless the switch is `auto`.
+static DEFERRING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static ADAPT: std::sync::Mutex<Option<adapt::Adapt>> = std::sync::Mutex::new(None);
+
+/// Whether list calls are written down at all: `1` (our threads translate them),
+/// `auto` (they are written down either way, and [`adapt`] decides who translates -
+/// see its text for why the choice is not made by running calls inline instead), or
+/// off, which is what every run of this layer has done until the switch was asked for.
 pub(crate) fn deferred() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = crate::harvest::on("LARP_DEFER_LISTS", false);
+        let asked = crate::harvest::word("LARP_DEFER_LISTS");
+        let auto = asked
+            .as_deref()
+            .is_some_and(|said| matches!(said.trim().to_ascii_lowercase().as_str(), "auto"));
+        let on = auto || crate::harvest::on("LARP_DEFER_LISTS", false);
+        AUTO.store(auto, std::sync::atomic::Ordering::Relaxed);
         tracing::info!(
             on,
-            "list calls: {} written down for our threads to translate (LARP_DEFER_LISTS=1 to defer, 0 for every call inline)",
+            auto,
+            "list calls: {} written down for our threads to translate (LARP_DEFER_LISTS=1 to defer, auto to try both ways and keep the faster, 0 for every call inline)",
             if on { "are" } else { "are not" }
         );
         on
     })
+}
+
+/// Whether a chunk handed over goes to our pool now, or to the title's thread that
+/// wrote it down. With the switch on (`1`) this is always true; with `auto` it is what
+/// [`adapt`] decided at the end of the last window.
+pub(crate) fn deferring() -> bool {
+    DEFERRING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A frame the title presented (`crate::host`'s meter): with `auto`, this tells
+/// [`adapt`], which may switch who translates from the next call on.
+pub(crate) fn frame(now: std::time::Instant) {
+    if !AUTO.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let mut held = ADAPT.lock().unwrap_or_else(|e| e.into_inner());
+    let adapt = held.get_or_insert_with(|| {
+        tracing::info!("deferred lists (auto): trying our threads and the title's own in turn (LARP_DEFER_LISTS=auto)");
+        adapt::Adapt::new(now)
+    });
+    let verdict = adapt.frame(now, crate::draw::drawn());
+    DEFERRING.store(adapt.defer(), std::sync::atomic::Ordering::Relaxed);
+    if let Some(v) = verdict {
+        tracing::info!(
+            ours = v.defer,
+            pairs = v.pairs,
+            ours_better_in = v.wins,
+            score_ours_over_titles = format_args!("{:.3}", v.ratio),
+            "deferred lists (auto): {} translate for the next {} s",
+            if v.defer { "our threads" } else { "the title's own threads" },
+            adapt::HOLD.as_secs()
+        );
+    }
 }
 
 /// Whether the pool of translate threads is up: false until the first deferred call

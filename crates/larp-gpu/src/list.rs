@@ -208,7 +208,27 @@ fn stream_of(this: This) -> Option<std::sync::Arc<thin::Stream>> {
 /// now - which is what happens while the feature is off, while its pool is down, and
 /// when this list's stream has fallen too far behind (crate::list::thin).
 fn defer(this: This, call: thin::Call) -> bool {
-    thin::deferred() && thin::up() && stream_of(this).is_some_and(|s| s.record(call))
+    if !thin::deferred() || !thin::up() {
+        return false;
+    }
+    if !thin::deferring() {
+        // `LARP_DEFER_LISTS=auto` has just decided the title's own thread translates.
+        // Whatever this list had written down goes first: the rule that keeps the host
+        // list seeing the title's order is the same [`settle`] every other inline path
+        // passes through, and skipping it would put this call ahead of a chunk our
+        // thread has not translated yet.
+        if let Some(stream) = stream_of(this) {
+            stream.settle();
+        }
+        return false;
+    }
+    stream_of(this).is_some_and(|s| s.record(call))
+}
+
+/// A frame the title presented, for the deferral's own trial of who translates
+/// (`LARP_DEFER_LISTS=auto`, [`thin::frame`]).
+pub(crate) fn thin_frame(now: std::time::Instant) {
+    thin::frame(now);
 }
 
 /// Runs everything written down for `this` list before its call goes on inline: the
