@@ -15783,6 +15783,20 @@ impl Meter {
             // line, not the last second's `frames`.
             let line_frames = std::mem::take(&mut self.line_frames) as f64;
             self.intervals_line();
+            // What the write epochs answered for themselves (`LARP_LIGHT_REFRESH`):
+            // spans whose hash matched, so no journal range was scanned at all; spans
+            // that had to be scanned; and of those, the ones the scan found written
+            // after all. A feature that saves nothing shows here as the middle number
+            // being everything, which is the honest way to A/B it off.
+            let light = crate::watch::light_stats();
+            if light[0] + light[1] + light[2] != 0 && line_frames > 0.0 {
+                tracing::debug!(
+                    "write epochs: {:.1} spans a frame settled on their hash alone, {:.1} had to scan the journal, {:.1} of those found something newer (LARP_LIGHT_REFRESH)",
+                    light[0] as f64 / line_frames,
+                    light[1] as f64 / line_frames,
+                    light[2] as f64 / line_frames
+                );
+            }
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
             #[cfg(feature = "diagnostics")]

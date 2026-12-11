@@ -266,6 +266,13 @@ pub(crate) struct Shadow {
     /// page of it fresh saw (0: never verified). Read with the cold skip on
     /// (`cold_skip`), and the reason a refresh can pass a chunk over.
     verified: Mutex<Vec<u64>>,
+    /// Spans of this copy that were asked about whole and found unchanged, with the
+    /// asking they were found clean at and the epoch of their blocks then
+    /// (`crate::watch::clean_since`). A refresh of the same span that finds the epoch
+    /// unmoved returns without asking the journal anything at all - which is the point:
+    /// a standing shadow of a title buffer is asked about the same span every
+    /// submission, and the range scan it would otherwise do is the work, not the copy.
+    clean_spans: Mutex<std::collections::HashMap<(usize, usize), (u64, u64)>>,
     /// Whether this copy is worth offering to the card again, and for which frame
     /// (`crate::cardmem::placeline`): a copy the card refused when it was made may
     /// find room later, and only a use that reads it says the card would want it
@@ -2359,6 +2366,7 @@ impl Shadow {
             len,
             copied: Mutex::new(vec![0; pages as usize]),
             verified: Mutex::new(Vec::new()),
+            clean_spans: Mutex::new(std::collections::HashMap::new()),
             place: crate::cardmem::placeline::Mark::new(),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
@@ -3427,8 +3435,38 @@ impl Shadow {
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
+            // The epoch question first: this exact span asked about before, found
+            // unchanged, and nothing in its blocks marked since. A view's bytes cannot
+            // answer it - the asking that stands never covers a view, because the
+            // kernel refuses to watch one - so this is the write-watched half only, and
+            // a span of a view falls through to the guards as it always did.
+            let cached = self
+                .clean_spans
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&(from, to))
+                .copied();
+            if let Some((asked, epoch)) = cached {
+                if let Some(now_epoch) = crate::watch::clean_since(from, to, asked, Some(epoch)) {
+                    if now_epoch != epoch {
+                        *self
+                            .clean_spans
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get_mut(&(from, to))
+                            .expect("the span read a moment ago") = (asked, now_epoch);
+                    }
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::add(crate::copystat::C::Checked, (to - from) as u64);
+                    return 0;
+                }
+            }
             #[cfg(feature = "diagnostics")]
             let asking = std::time::Instant::now();
+            // The asking this range was answered from, out of the closure below: the
+            // cache entry has to name it, because "no note newer" is only a statement
+            // about the asking that found nothing.
+            let mut asked = 0u64;
             let copied_opt = WATCH_SCRATCH.with(|cell| {
                 let mut written = cell.borrow_mut();
                 // (The chunk marks covering the same range, for the walk that
@@ -3445,6 +3483,7 @@ impl Shadow {
                     skip.then_some(&mut marks),
                     d4k.then_some(&mut subs),
                 )?;
+                asked = now;
                 self.watched.store(1, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
                 {
@@ -3471,6 +3510,18 @@ impl Shadow {
                     use crate::copystat::{C, add};
                     add(C::Checked, (to - from) as u64);
                     add(C::Unchanged, (to - from).saturating_sub(copied) as u64);
+                }
+                // Found clean this time: remember the span with the asking that said so
+                // and the epoch now, until the asking that stands covers the range and
+                // the epochs answer for it instead of a journal walk. Bounded, because
+                // the spans of a copy are its pieces and a long run of one-off ranges
+                // would otherwise grow with the frame rather than with the buffer.
+                if let Some(epoch) = crate::watch::clean_since(from, to, asked, None) {
+                    let mut spans = self.clean_spans.lock().unwrap_or_else(|e| e.into_inner());
+                    if spans.len() >= 8192 {
+                        spans.clear();
+                    }
+                    spans.insert((from, to), (asked, epoch));
                 }
                 return copied;
             }

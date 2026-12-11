@@ -67,6 +67,16 @@ pub(crate) const FEATURES: &[Feature] = &[
         what: "waits for every pipeline being made even on a build whose watchdog cannot be fed",
     },
     Feature {
+        name: "LARP_LIGHT_REFRESH",
+        default: "on",
+        what: "a standing copy that asked about a span and found it unchanged asks again only when a per-block write epoch moves, instead of scanning the journal for the range at every submission",
+    },
+    Feature {
+        name: "LARP_EPOCH_SHIFT",
+        default: "16 (64 KiB blocks)",
+        what: "the block of address space one write epoch counts, for a title whose buffers are few and huge",
+    },
+    Feature {
         name: SEND_AS_PREPARED,
         default: "off (`report` plans and counts; sending groups early is not in this build)",
         what: "a large immediate submission is planned as groups the card could run while the next is still being prepared, and the report line says whether this title's submissions have dependency-closed boundaries worth cutting",

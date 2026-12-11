@@ -114,6 +114,136 @@ static SUB_JOURNALS: [RwLock<BTreeMap<usize, (u64, u64, u16)>>; SHARDS] =
 /// says of it, and waits ([`wait_pending_journal_notes`]).
 static PENDING_JOURNAL_NOTES: [AtomicUsize; SHARDS] = [const { AtomicUsize::new(0) }; SHARDS];
 
+/// Per-block write epochs, and what a refresh may skip because of them
+/// (`LARP_LIGHT_REFRESH`, on; `LARP_EPOCH_SHIFT` for the block size).
+///
+/// A standing copy - a shadow of a title buffer refreshed at every submission - asks
+/// the same question about the same span over and over: has anything in these bytes
+/// been written since I last took them? Asking that through the journal means a range
+/// scan per refresh, and with the tens of thousands of standing shadows of a city the
+/// scan is the work, not the copy. `REGION_EPOCHS` answers it instead from one counter
+/// per block of address space: a counter moves when a page of that block is noted
+/// written, when the memory is remapped, and when the guards are opened or closed over
+/// it - the ways bytes become new without the journal having said so. A matching hash
+/// is proof rather than a hint, and the refresh returns without walking a page.
+///
+/// The proof is only as good as the bumps, so the early answer is taken only where the
+/// asking that stands covers the range - nothing is claimed clean about bytes nobody
+/// has asked the kernel about since the copy took them - and a hash that does not match
+/// falls back to the journal range itself, the older and slower truth.
+///
+/// Their `LARP_LIGHT_REFRESH` also answers for guarded physical-page views, whose
+/// writes reach us as faults rather than notes, and to be sound there it keeps a
+/// `PUBLISHED` bitmap of blocks the guards have vouched for. That half is not here: it
+/// rests on reading the guards under a shared lock, and this tree's guards are one
+/// mutex - a change of its own to make first. Write-watched memory is where the
+/// standing shadows are.
+const REGION_BUCKETS: usize = 1 << 20;
+static REGION_EPOCHS: [AtomicU64; REGION_BUCKETS] = [const { AtomicU64::new(1) }; REGION_BUCKETS];
+
+/// The block of address space one epoch counts: 64 KiB, or a coarser setting up to
+/// 1 GiB for a title whose buffers are few and huge.
+fn region_shift() -> usize {
+    static SHIFT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *SHIFT.get_or_init(|| {
+        std::env::var("LARP_EPOCH_SHIFT")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(16, |s| s.clamp(16, 30))
+    })
+}
+
+/// Whether epochs are consulted at all: `LARP_LIGHT_REFRESH=0` asks every span the
+/// slow way, which is also how the two are compared on one run of one title.
+fn light_refresh() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::harvest::on("LARP_LIGHT_REFRESH", true))
+}
+
+/// Marks the blocks `start..end` covers newly unknown. A range wider than the whole
+/// table bumps every counter, which is the honest answer for a remap of gigabytes:
+/// all of it is unknown now, not only the part the title touched.
+fn bump_region_epochs(start: usize, end: usize) {
+    if start >= end {
+        return;
+    }
+    let shift = region_shift();
+    let first = start >> shift;
+    let last = (end - 1) >> shift;
+    if last - first + 1 >= REGION_BUCKETS {
+        for slot in &REGION_EPOCHS {
+            slot.fetch_add(1, Ordering::Release);
+        }
+        return;
+    }
+    for r in first..=last {
+        REGION_EPOCHS[r & (REGION_BUCKETS - 1)].fetch_add(1, Ordering::Release);
+    }
+}
+
+/// The hash of the epochs of the blocks `[start, end)` covers: equal at two times
+/// only if no block of the range was marked between them.
+fn region_epoch(start: usize, end: usize) -> u64 {
+    if start >= end {
+        return 0;
+    }
+    let shift = region_shift();
+    let first = start >> shift;
+    let last = (end - 1) >> shift;
+    let mut hash = 0u64;
+    if last - first + 1 >= REGION_BUCKETS {
+        for slot in &REGION_EPOCHS {
+            hash = hash.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(slot.load(Ordering::Acquire));
+        }
+        return hash;
+    }
+    for r in first..=last {
+        hash = hash
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            .wrapping_add(REGION_EPOCHS[r & (REGION_BUCKETS - 1)].load(Ordering::Acquire));
+    }
+    hash
+}
+
+/// Since the last line: the spans an epoch settled without a journal walk, the ones
+/// that had to fall back to one, and the spans a fallback refused.
+static LIGHT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// [`LIGHT`], taken.
+pub(crate) fn light_stats() -> [u64; 3] {
+    [0, 1, 2].map(|i| LIGHT[i].swap(0, Ordering::Relaxed))
+}
+
+/// Whether `[start, end)` is known unchanged since a copy asked about it at
+/// `last_asked`. The asking that stands must cover the range; then either the epochs
+/// match the `clean_epoch` the caller recorded when it last found this span clean, or
+/// the journal holds no note of these pages newer than `last_asked`. The range's epoch
+/// as it stands is returned, to record against the next ask.
+pub(crate) fn clean_since(start: usize, end: usize, last_asked: u64, clean_epoch: Option<u64>) -> Option<u64> {
+    if !light_refresh() || start >= end {
+        return None;
+    }
+    covered_by(start / PAGE, end.div_ceil(PAGE))?;
+    let ep = region_epoch(start, end);
+    if clean_epoch == Some(ep) {
+        LIGHT[0].fetch_add(1, Ordering::Relaxed);
+        return Some(ep);
+    }
+    match shard_spans(start / PAGE, end.div_ceil(PAGE))
+        .into_iter()
+        .any(|(shard, lo, hi)| journal_shard_read(shard).range(lo..hi).any(|(_, &w)| w > last_asked))
+    {
+        true => {
+            LIGHT[2].fetch_add(1, Ordering::Relaxed);
+            None
+        }
+        false => {
+            LIGHT[1].fetch_add(1, Ordering::Relaxed);
+            Some(ep)
+        }
+    }
+}
+
 /// Which piece of the journal `page` lives in.
 #[inline]
 fn journal_shard(page: usize) -> usize {
@@ -445,6 +575,10 @@ fn record_pages(
 ) {
     let d4k = dirty4k();
     for &(page, mask) in pages {
+        // (The block this page belongs to is now known-written, for every span whose
+        // epoch hash counts that block - marked before the note exists, so no refresh
+        // can read the old hash and the new note in that order.)
+        bump_region_epochs(page * PAGE, (page + 1) * PAGE);
         let before = written.insert(page, now).unwrap_or(0);
         if !kernel_sub {
             // (A whole page the guards caught a write in. With bits on, the entry
@@ -494,6 +628,7 @@ fn journal_record(pages: &[(usize, u16)], now: u64, kernel_sub: bool) {
 /// not see because it is not a view.
 fn journal_record_range(first: usize, last: usize, now: u64) {
     let d4k = dirty4k();
+    bump_region_epochs(first * PAGE, last * PAGE);
     for (shard, lo, hi) in shard_spans(first, last) {
         let mut prevs: Vec<(usize, u64)> = Vec::new();
         {
@@ -1489,6 +1624,9 @@ fn still_hot(g: &mut Guards, block: usize) -> bool {
 /// guarded less than [`hot`]'s time ago, it rests unguarded that long.
 fn faulted(g: &mut Guards, block: usize) {
     let Some(keep) = hot() else { return };
+    // (A title write faulted on this block: the write happened, whatever the guards
+    // go on to note about it, and the block's epoch moves now.)
+    bump_region_epochs(block * BLOCK, (block + 1) * BLOCK);
     if let Some(at) = g.guarded_at.remove(&block) {
         let now = std::time::Instant::now();
         if now.duration_since(at) < keep {
@@ -1659,6 +1797,10 @@ fn protect(g: &mut Guards, from: usize, to: usize) {
 /// noting those not committed (unmapped) absent.
 fn protect_run(g: &mut Guards, from: usize, to: usize) {
     let _zone = larp_tracy::zone!("guards: protect blocks");
+    // (These blocks are being made read-only, which is the guards' way of saying
+    // "writes here will be reported from now on, and anything believed clean here is
+    // being watched differently": their epochs move with them.)
+    bump_region_epochs(from * BLOCK, to * BLOCK);
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
     let set = |from: usize, to: usize| {
         let mut old = 0;
@@ -1903,6 +2045,9 @@ fn open_into(g: &mut Guards, start: usize, end: usize, to_open: &mut Vec<usize>)
     if start >= end || (g.protected.is_empty() && g.alias.is_empty()) {
         return false;
     }
+    // (Being opened for writing is a write having happened, or a block ceasing to be
+    // watched: either way a span that covered it is not known-clean any more.)
+    bump_region_epochs(start, end);
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
     // Single-block fast path (e.g. 64 KiB pieces in `opening`) when `first` is
     // not itself an alias: avoids allocating `blocks` and `shown` `Vec`s.
@@ -2394,6 +2539,10 @@ pub fn title_memory_reading_now(at: usize, len: usize) -> Option<Reading> {
 /// shows is new and read-write, so it is no longer guarded (nor known
 /// unmapped).
 pub fn title_memory_remapped(at: usize, len: usize) {
+    // (Whatever was noted about these addresses speaks of bytes that are gone: the
+    // epochs of the blocks they lay in move, so no span covering them is believed
+    // clean on the strength of a hash taken before the remap.)
+    bump_region_epochs(at, at.saturating_add(len));
     crate::finals::remapped(at, len);
     #[cfg(feature = "diagnostics")]
     let _counted = crate::vmcalls::remapped(len);
@@ -2420,6 +2569,9 @@ fn unguarded(at: usize, len: usize) {
     if len == 0 {
         return;
     }
+    // (The views over these bytes are gone and others will take their place: any
+    // span that believed them clean must ask again.)
+    bump_region_epochs(at, at.saturating_add(len));
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     let range = first..last;
     // Other bytes now, with their own protection.
@@ -2813,6 +2965,58 @@ mod tests {
         record_sub_entry(&mut one, 7, 4, 0, 0b0001);
         promote_sub_whole(&mut one, 7, 4, 0);
         assert_eq!(one[&7], (4, 0, u16::MAX), "the same asking: the entry's own predecessor");
+    }
+
+    /// What the epoch hash is promised, and the only thing a refresh skip rests on:
+    /// a hash over a range moves when a block inside it is marked, does not move when
+    /// a block outside it is, and two ranges sharing no block are not confused for each
+    /// other. A mark over more than the whole table moves every counter, so every
+    /// hash moves - the remap-of-gigabytes case, where "nothing here is known" is the
+    /// right answer rather than a missed one.
+    #[test]
+    fn an_epoch_hash_moves_for_the_blocks_it_covers_and_for_nobody_else() {
+        let shift = region_shift();
+        let block = |n: usize| n << shift;
+        // (Blocks far from every other case: the table is one for the process, and
+        // another test in this binary may be marking epochs of its own.)
+        let inside = (block(100_000), block(100_000) + (1 << shift));
+        let neighbour = (block(100_400), block(100_400) + (1 << shift));
+        let (was_in, was_neighbour) = (region_epoch(inside.0, inside.1), region_epoch(neighbour.0, neighbour.1));
+
+        bump_region_epochs(inside.0, inside.1);
+        assert_ne!(region_epoch(inside.0, inside.1), was_in, "a mark inside the range moves its hash");
+        assert_eq!(
+            region_epoch(neighbour.0, neighbour.1), was_neighbour,
+            "and leaves a neighbour's alone"
+        );
+
+        // A mark on the block between two ranges moves neither: the hash is of the
+        // blocks the range covers, not of the address around it.
+        let (a, b) = (block(200_000), block(200_002));
+        let (was_a, was_b) = (
+            region_epoch(a, a + (1 << shift)),
+            region_epoch(b, b + (1 << shift)),
+        );
+        bump_region_epochs(a + (1 << shift), a + 2 * (1 << shift));
+        assert_eq!(region_epoch(a, a + (1 << shift)), was_a, "the block between is not the range's");
+        assert_eq!(region_epoch(b, b + (1 << shift)), was_b);
+        // The hash is of the counters, not of the addresses, so two untouched blocks
+        // hash the same - which costs nothing, because what a refresh compares is the
+        // same range's hash at two times, and a mark anywhere in it moves that.
+        assert_eq!(was_a, was_b, "equal content hashes equal");
+        bump_region_epochs(a, a + (1 << shift));
+        assert_ne!(
+            region_epoch(a, a + (1 << shift)),
+            region_epoch(b, b + (1 << shift)),
+            "and once one of them is marked, they part"
+        );
+
+        let before = region_epoch(inside.0, inside.1);
+        bump_region_epochs(0, REGION_BUCKETS << shift);
+        assert_ne!(
+            region_epoch(inside.0, inside.1), before,
+            "a mark over the whole table moves every range's hash"
+        );
     }
 
     /// The step is part of what an entry of the answer means. A report as wide as a
