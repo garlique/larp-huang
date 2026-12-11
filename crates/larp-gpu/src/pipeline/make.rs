@@ -2192,7 +2192,11 @@ fn progress() {
                 last_commit_sample = Instant::now();
                 let _one = GUARD_REFRESH.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(commit) = SystemCommit::sample() {
-                    note_throttled(commit.headroom(), commit.limit);
+                    // Free physical RAM, for the brake's second reading - asked
+                    // for only while the brake is on, since one more
+                    // `GlobalMemoryStatusEx` per sample otherwise buys nothing.
+                    let phys = throttle_asked().then(crate::host::available_physical_ram).flatten();
+                    note_throttled(commit.headroom(), phys, commit.limit);
                     if keep_graphics_pipelines() {
                         let low = commit.headroom() < LOW_COMMIT_HEADROOM_BYTES;
                         if low && !commit_warning_active {
@@ -2797,6 +2801,24 @@ fn throttle_floor(limit: u64) -> u64 {
     (limit / 64).clamp(1 << 30, LOW_COMMIT_HEADROOM_BYTES)
 }
 
+/// The one number [`throttled_by`] judges: the tighter of what the machine can
+/// still commit and what it has free in physical memory.
+///
+/// Commit headroom alone misses the way a compile burst actually hurts. Each
+/// worker's driver compile takes a few hundred megabytes of working set, and on
+/// a PC that has its browser and its launcher open that working set comes out of
+/// free RAM, not out of the commit limit - the page file grows to take the charge
+/// and the commit number stays healthy while the machine is already paging every
+/// compile's data in and out. Watching free physical RAM as well is the other
+/// fork's #239; the floor it is compared to stays this tree's own, scaled to the
+/// machine ([`throttle_floor`]) rather than a flat two gigabytes.
+///
+/// `phys` is `None` where the machine would not say: the brake then stands on
+/// commit headroom alone, exactly as it did before.
+fn brake_headroom(commit: u64, phys: Option<u64>) -> u64 {
+    phys.map_or(commit, |phys| commit.min(phys))
+}
+
 /// Whether lane `i` may take the next pipeline. While the brake is on, only lane 0
 /// may: every lane waiting is what this used to be, and on a machine that lives under
 /// the floor for a whole run that is not a brake but a full stop with no timeout to
@@ -2820,10 +2842,11 @@ static PAUSED: AtomicU64 = AtomicU64::new(0);
 /// same breath rather than the next load.
 const THROTTLE_PAUSE: Duration = Duration::from_millis(250);
 
-/// Records what the commit sample says, and says once each way when the brake
+/// Records what the memory sample says, and says once each way when the brake
 /// goes on and off: a load that takes longer than usual should be able to say
-/// why it did.
-fn note_throttled(headroom: u64, limit: u64) {
+/// why it did, and which of its two readings said so ([`brake_headroom`]).
+fn note_throttled(commit: u64, phys: Option<u64>, limit: u64) {
+    let headroom = brake_headroom(commit, phys);
     let low = throttled_by(headroom, limit);
     let was = THROTTLED.swap(low, Ordering::Relaxed);
     if was == low {
@@ -2833,12 +2856,16 @@ fn note_throttled(headroom: u64, limit: u64) {
     match low {
         true => tracing::info!(
             headroom_mib = headroom >> 20,
+            commit_headroom_mib = commit >> 20,
+            phys_free_mib = phys.map_or(0, |p| p >> 20),
             limit_mib = limit >> 20,
             floor_mib = throttle_floor(limit) >> 20,
-            "host pipeline workers: the PC is short of commit headroom for its size, all but one worker waits (LARP_PIPELINE_THROTTLE=0 makes them go on)"
+            "host pipeline workers: the PC is short of memory for its size (commit headroom, or free physical RAM with it), all but one worker waits (LARP_PIPELINE_THROTTLE=0 makes them go on)"
         ),
         false => tracing::info!(
             headroom_mib = headroom >> 20,
+            commit_headroom_mib = commit >> 20,
+            phys_free_mib = phys.map_or(0, |p| p >> 20),
             paused,
             "host pipeline workers: headroom back, compiles go on"
         ),
@@ -3458,6 +3485,31 @@ mod tests {
         let server = 4096 * gib;
         assert_eq!(throttle_floor(server), LOW_COMMIT_HEADROOM_BYTES, "and never above the eight");
         assert!(throttled_by(4 * gib, server), "4 GiB on a server-sized limit waits");
+    }
+
+    /// The brake looks at the tighter of its two readings. A compile burst that
+    /// takes its working set out of free RAM while the page file absorbs the commit
+    /// charge is exactly the machine the brake exists for, and commit headroom alone
+    /// cannot see it (the other fork's #239). Where the machine will not say its
+    /// free RAM, the brake stands on commit alone, as it did before.
+    #[test]
+    fn the_brake_reads_free_physical_ram_as_well_as_commit_headroom() {
+        let gib = 1 << 30;
+        let floor_of = throttle_floor(64 * gib);
+        assert_eq!(floor_of, gib, "a 64 GiB limit brakes under a gigabyte");
+        // Commit healthy, physical RAM nearly gone: the burst is already paging.
+        let tight_ram = 600 * gib / 1024;
+        assert_eq!(brake_headroom(40 * gib, Some(tight_ram)), tight_ram, "free RAM is the tighter reading");
+        assert!(throttled_by(brake_headroom(40 * gib, Some(tight_ram)), 64 * gib), "and it brakes a machine whose commit looks fine");
+        // Physical RAM comfortable, commit short: the older half brakes on its own.
+        assert_eq!(brake_headroom(gib / 2, Some(30 * gib)), gib / 2, "commit is the tighter reading");
+        assert!(throttled_by(brake_headroom(gib / 2, Some(30 * gib)), 64 * gib), "and it brakes by itself");
+        // Both comfortable: the tighter of two healthy readings, and no brake.
+        assert_eq!(brake_headroom(40 * gib, Some(30 * gib)), 30 * gib, "the tighter of two healthy readings");
+        assert!(!throttled_by(brake_headroom(40 * gib, Some(30 * gib)), 64 * gib), "and neither of them brakes");
+        // No reading at all: commit alone, which is what this brake was before.
+        assert_eq!(brake_headroom(40 * gib, None), 40 * gib, "no reading: commit alone, as before");
+        assert!(!throttled_by(brake_headroom(2 * gib, None), 64 * gib), "and 2 GiB of commit clears the floor");
     }
 
     /// Under the brake one lane still compiles, and it is always the same one: a
