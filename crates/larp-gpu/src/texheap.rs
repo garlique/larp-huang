@@ -65,8 +65,43 @@ unsafe extern "C" {
 /// such heaps (the allocator's own default size for its heaps).
 pub(crate) const BLOCK: u64 = 64 << 20;
 
-/// The allocator and its pools (the shim's `Heaps`), kept for the run.
-struct Allocator(*mut c_void);
+/// The same heaps on a card whose budget is tight (`crate::cardmem::tight_budget`):
+/// a big heap that cannot be filled is memory the layer holds and cannot use, and a
+/// tight card is exactly where the next texture may be the one that does not fit.
+const BLOCK_COMPACT: u64 = 32 << 20;
+
+/// The heap size this run cuts its pools' heaps at, chosen once: an override
+/// (`LARP_TEX_BLOCK_MB`, 8 to 256 MiB) or the card's own size.
+fn block_size() -> u64 {
+    static CHOSEN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *CHOSEN.get_or_init(|| select_block_size(std::env::var("LARP_TEX_BLOCK_MB").ok().as_deref(), crate::cardmem::tight_budget()))
+}
+
+/// The choice, apart from the environment and the card: an override inside the
+/// range the allocator is sane at, and otherwise the full or the compact heap.
+fn select_block_size(override_mb: Option<&str>, tight_budget: bool) -> u64 {
+    if let Some(raw) = override_mb
+        && let Ok(mb) = raw.trim().parse::<u64>()
+        && (8..=256).contains(&mb)
+    {
+        return mb << 20;
+    }
+    if tight_budget { BLOCK_COMPACT } else { BLOCK }
+}
+
+/// The heap size the pools are actually cut at (the default, until the
+/// allocator is made).
+pub(crate) fn block() -> u64 {
+    block_size()
+}
+
+/// The allocator and its pools (the shim's `Heaps`), kept for the run, with the
+/// heap size it was made with: a pool laid out is not re-laid, and a report that
+/// says a different number from the one the allocator grows by is worse than none.
+struct Allocator {
+    raw: *mut c_void,
+    block: u64,
+}
 // SAFETY: D3D12 Memory Allocator's allocator is made for use from any
 // thread (its own locks).
 unsafe impl Send for Allocator {}
@@ -85,8 +120,9 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut allocator = std::ptr::null_mut();
-                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), BLOCK, &mut allocator).ok()?;
-                    Ok(Allocator(allocator))
+                    let block = block_size();
+                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, &mut allocator).ok()?;
+                    Ok(Allocator { raw: allocator, block })
                 })()
             };
             match made {
@@ -94,7 +130,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     tracing::info!(
                         "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
                          layer's pools, a heap made while the card's budget allows",
-                        BLOCK >> 20
+                        allocator.block >> 20
                     );
                     Some(allocator)
                 }
@@ -120,12 +156,12 @@ pub(crate) fn texture(
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow = crate::cardmem::may_grow(BLOCK);
+    let grow = crate::cardmem::may_grow(allocator.block);
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
         larp_d3d12ma_texture(
-            allocator.0,
+            allocator.raw,
             host.device.as_raw(),
             desc,
             state.0,
@@ -172,7 +208,7 @@ pub(crate) fn bytes() -> Option<[u64; 2]> {
     let allocator = ALLOCATOR.get()?.as_ref()?;
     let (mut heaps, mut taken) = (0u64, 0u64);
     // SAFETY: the allocator is live for the run; the out pointers are ours.
-    unsafe { larp_d3d12ma_bytes(allocator.0, &mut heaps, &mut taken) };
+    unsafe { larp_d3d12ma_bytes(allocator.raw, &mut heaps, &mut taken) };
     Some([heaps, taken])
 }
 
@@ -184,8 +220,31 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
     let (mut count, mut pooled, mut all, mut taken) = (0u64, 0u64, 0u64, 0u64);
     // SAFETY: the allocator is live for the run; the out pointers are ours.
     unsafe {
-        larp_d3d12ma_blocks(allocator.0, &mut count, &mut pooled);
-        larp_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
+        larp_d3d12ma_blocks(allocator.raw, &mut count, &mut pooled);
+        larp_d3d12ma_bytes(allocator.raw, &mut all, &mut taken);
     }
     Some([count, pooled, all])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{select_block_size, BLOCK, BLOCK_COMPACT};
+
+    /// The heap size the pools are cut at: the card's own choice, and an
+    /// override only when it is a size the allocator is sane at. A mistyped or
+    /// absurd value leaves the card's choice rather than making a pool of
+    /// gigabyte heaps or of eight-megabyte ones.
+    #[test]
+    fn the_heap_size_is_the_cards_or_a_sane_override() {
+        assert_eq!(select_block_size(None, false), BLOCK, "a card with room: the full heap");
+        assert_eq!(select_block_size(None, true), BLOCK_COMPACT, "a tight card: the compact heap");
+        assert_eq!(select_block_size(Some("128"), false), 128 << 20, "an override inside the range");
+        assert_eq!(select_block_size(Some(" 64 "), true), 64 << 20, "spaces and all");
+        assert_eq!(select_block_size(Some("8"), true), 8 << 20, "the small end of the range");
+        assert_eq!(select_block_size(Some("256"), false), 256 << 20, "the large end of it");
+        assert_eq!(select_block_size(Some("4"), true), BLOCK_COMPACT, "under the range: the card's choice");
+        assert_eq!(select_block_size(Some("1024"), false), BLOCK, "over it: the card's choice");
+        assert_eq!(select_block_size(Some(""), true), BLOCK_COMPACT, "empty is no override");
+        assert_eq!(select_block_size(Some("sixty-four"), false), BLOCK, "not a number is no override");
+    }
 }

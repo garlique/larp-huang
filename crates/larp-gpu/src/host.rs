@@ -626,6 +626,10 @@ impl Spans {
 }
 
 mod copy_stream;
+/// A large immediate submission, planned as groups the card could run while the
+/// next is still being prepared. Plans and counts; see its own text for what it
+/// does not do yet.
+pub(crate) mod sendprep;
 
 /// The copies `copies` in the order they were taken, as the copy
 /// queue's runs: indices into `copies`, in order. The same bytes are the
@@ -872,6 +876,59 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
 
 #[cfg(test)]
 mod oversized_generation_tests {
+    /// The cache's rule, in a truth table: only a repeat of the same copy, in the
+    /// same class, with every asked state already seen and any write already noted
+    /// may skip the map. An empty cache (copy 0) never answers, and a use that
+    /// writes a texture the cache has only seen read must go through.
+    #[test]
+    fn the_uses_cache_answers_only_a_use_the_map_cannot_change() {
+        use super::{mru_covers, use_class, TEXTURE_READ};
+        let (key, other) = (0x1234usize, 0x5678usize);
+        // (The classes are what `use_class` makes of an asked state: any read is
+        // TEXTURE_READ, a state that writes the texture is its own.)
+        let (read, write_state) = (TEXTURE_READ, 0x8u32);
+        let (read_class, write_class) = (use_class(read), use_class(write_state));
+        // (Asks with the copy cached, the class cached, the states seen and the
+        // write flag cached on one side, and the class, states and write of the use
+        // being asked about on the other.)
+        let covers = |copy, cached_class, seen, cache_write, want_class, want, writes| {
+            mru_covers(copy, key, cached_class as u64, want_class, seen, want, cache_write, writes)
+        };
+
+        assert!(
+            covers(key, read_class, u64::from(read), false, read_class, read, false),
+            "the same read again"
+        );
+        assert!(
+            !covers(other, read_class, u64::from(read), false, read_class, read, false),
+            "another texture"
+        );
+        assert!(
+            !covers(0, read_class, u64::from(read), false, read_class, read, false),
+            "nothing cached yet"
+        );
+        assert!(
+            !covers(key, write_class, u64::from(read) | u64::from(write_state), true, read_class, read, false),
+            "another class is another use, however well the states are covered"
+        );
+        assert!(
+            !covers(key, read_class, 0, false, read_class, read, false),
+            "a state the cache has not seen must reach the map"
+        );
+        assert!(
+            covers(key, write_class, u64::from(write_state), true, write_class, write_state, true),
+            "a write already noted is covered by the entry that noted it"
+        );
+        assert!(
+            !covers(key, write_class, u64::from(write_state), false, write_class, write_state, true),
+            "a write the cache has not seen yet is not covered"
+        );
+        assert!(
+            covers(key, read_class, u64::from(read) | 0xF00, false, read_class, 0, false),
+            "asking no state changes nothing"
+        );
+    }
+
     use super::{downscaled, oversized_generation_warning};
 
     fn close(a: f64, b: f64) -> bool {
@@ -3484,6 +3541,18 @@ pub(crate) struct HostList {
     /// texture the list names alive until it is reset, even if the title
     /// releases the resource first.
     named: Mutex<FastMap<usize, Named>>,
+    /// [`HostList::uses`]'s last answer, kept out of the map's lock: the copy it
+    /// was about (`0` for none), and the class, the states seen and the write flag
+    /// the map holds for it. A draw group uses one texture with the same states
+    /// over and over, and every one of those repeats otherwise costs a lock on
+    /// [`HostList::named`] and a hash of the copy's address to change nothing: the
+    /// class matches, the states are already seen, the write is already noted.
+    /// `seen` and `write` only ever grow here - nothing takes a use back - so a hit
+    /// is true of the map whatever another thread is doing to it at the same time.
+    mru_copy: std::sync::atomic::AtomicUsize,
+    mru_class: std::sync::atomic::AtomicU64,
+    mru_seen: std::sync::atomic::AtomicU64,
+    mru_write: std::sync::atomic::AtomicBool,
     /// The layouts the list's title barriers leave their textures in, in
     /// recorded order: host copy, subresource range, host layout. Applied
     /// to the textures when the list is submitted
@@ -3663,6 +3732,33 @@ impl Named {
     fn of(copy: &std::sync::Arc<crate::resource::HostTexture>) -> Named {
         Named { _copy: copy.clone(), last: 0, seen: 0, write: false }
     }
+}
+
+/// Whether a use can be answered from a list's [`HostList::uses`] cache: the same
+/// copy, the class the map already holds for it, every state this call asks already
+/// seen, and - if this call writes the texture - a write already noted.
+///
+/// The states a list has seen for a texture only ever grow (nothing here takes a
+/// use back, and a list that is reset brings a new cache with it), so a hit means
+/// the map entry cannot change and the answer to "is this another use than the
+/// list's last" is no. A stale hit is impossible for that reason; a stale miss only
+/// costs the lock.
+#[allow(clippy::too_many_arguments)]
+fn mru_covers(
+    cached_copy: usize,
+    key: usize,
+    cached_class: u64,
+    class: u32,
+    cached_seen: u64,
+    wanted: u32,
+    cached_write: bool,
+    write: bool,
+) -> bool {
+    cached_copy == key
+        && cached_copy != 0
+        && cached_class == class as u64
+        && cached_seen & u64::from(wanted) == u64::from(wanted)
+        && (!write || cached_write)
 }
 
 /// The host states in which a texture is written (target, unordered
@@ -8260,6 +8356,10 @@ impl Host {
                 held_lately: Default::default(),
                 scratch: Mutex::default(),
                 named: Mutex::default(),
+                mru_copy: std::sync::atomic::AtomicUsize::new(0),
+                mru_class: std::sync::atomic::AtomicU64::new(0),
+                mru_seen: std::sync::atomic::AtomicU64::new(0),
+                mru_write: std::sync::atomic::AtomicBool::new(false),
                 entries: Mutex::default(),
                 away: Mutex::default(),
                 has_away: std::sync::atomic::AtomicBool::new(false),
@@ -11258,6 +11358,11 @@ impl Host {
         self.sweep(late);
         crate::submitzones::to(crate::submitzones::Place::Lock);
         let active = enter_submit_guard();
+        // (Under the submission lock, before anything of this submission is planned:
+        // moving a copy into the card's memory replaces it in the tables, and no
+        // flight may be planned against one copy and run against another.
+        // `crate::cardmem::placeline`.)
+        crate::cardmem::placeline::mover();
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -12474,9 +12579,28 @@ impl HostList {
         // which its host copy's flags do not allow, writes its twin.)
         let write = wanted & WRITE_STATES != 0;
         let class = use_class(wanted);
-        let (before, _new) = {
+        let mru = crate::harvest::on(crate::harvest::USES_MRU, true);
+        let key = std::sync::Arc::as_ptr(copy) as usize;
+        if mru
+            && mru_covers(
+                self.mru_copy.load(Ordering::Acquire),
+                key,
+                self.mru_class.load(Ordering::Relaxed),
+                class,
+                self.mru_seen.load(Ordering::Relaxed),
+                wanted,
+                self.mru_write.load(Ordering::Relaxed),
+                write,
+            )
+        {
+            // Nothing the map holds would change, and the answer to "is this
+            // another use than the list's last of this texture" is no: the class
+            // is the one it already carries.
+            return false;
+        }
+        let (before, _new, seen, writing) = {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
-            let n = named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy));
+            let n = named.entry(key).or_insert_with(|| Named::of(copy));
             let before = std::mem::replace(&mut n.last, class);
             if before != class {
                 n.seen = 0;
@@ -12484,8 +12608,17 @@ impl HostList {
             let new = n.seen & wanted != wanted || wanted == 0 && before != class;
             n.seen |= wanted;
             n.write |= write;
-            (before, new)
+            (before, new, n.seen, n.write)
         };
+        if mru {
+            self.mru_class.store(class as u64, Ordering::Relaxed);
+            self.mru_seen.store(u64::from(seen), Ordering::Relaxed);
+            self.mru_write.store(writing, Ordering::Relaxed);
+            // (Last, so a reader that sees the copy also sees a state cache that
+            // belongs to it; a stale combination can only cost a repeat of the
+            // slow path, never skip one that was needed.)
+            self.mru_copy.store(key, Ordering::Release);
+        }
         // Diagnostics: what the title's barriers say of the texture where
         // the use stands. (Unordered access asked of a depth texture is
         // its twin's: the title has the texture in that layout all the
@@ -15460,6 +15593,9 @@ impl Meter {
         self.line_frames += 1;
         self.plots.frame();
         crate::overlay::perf::frame();
+        // The deferral's trial of who translates (`LARP_DEFER_LISTS=auto`): it scores
+        // the frames as they are presented, and says nothing at all unless asked for.
+        crate::list::thin_frame(now);
         crate::cardzones::frame();
         let elapsed = now.saturating_duration_since(self.since);
         if elapsed < std::time::Duration::from_secs(1) {
@@ -15558,10 +15694,13 @@ impl Meter {
         crate::passrec::line(frames);
         #[cfg(feature = "diagnostics")]
         crate::descriptor::host::drawstat::line(frames);
+        crate::host::sendprep::line(frames);
         #[cfg(feature = "diagnostics")]
         crate::descriptor::stage::line(frames);
         #[cfg(feature = "diagnostics")]
         crate::list::dispatch_x_line(frames);
+        #[cfg(feature = "diagnostics")]
+        crate::list::thin_line(frames);
         #[cfg(feature = "diagnostics")]
         crate::skinstat::line(frames);
         #[cfg(feature = "diagnostics")]
@@ -15644,6 +15783,20 @@ impl Meter {
             // line, not the last second's `frames`.
             let line_frames = std::mem::take(&mut self.line_frames) as f64;
             self.intervals_line();
+            // What the write epochs answered for themselves (`LARP_LIGHT_REFRESH`):
+            // spans whose hash matched, so no journal range was scanned at all; spans
+            // that had to be scanned; and of those, the ones the scan found written
+            // after all. A feature that saves nothing shows here as the middle number
+            // being everything, which is the honest way to A/B it off.
+            let light = crate::watch::light_stats();
+            if light[0] + light[1] + light[2] != 0 && line_frames > 0.0 {
+                tracing::debug!(
+                    "write epochs: {:.1} spans a frame settled on their hash alone, {:.1} had to scan the journal, {:.1} of those found something newer (LARP_LIGHT_REFRESH)",
+                    light[0] as f64 / line_frames,
+                    light[1] as f64 / line_frames,
+                    light[2] as f64 / line_frames
+                );
+            }
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
             #[cfg(feature = "diagnostics")]
@@ -19692,6 +19845,10 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             bottom: height as i32,
         };
         AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, false)?;
+        // A console box never dims its display while a game runs, and the
+        // title never asks; from the window the player looks at, neither do we
+        // (crate::awake).
+        crate::awake::keep_awake();
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
@@ -20270,6 +20427,10 @@ pub(crate) mod pix_test_support {
             held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
             scratch: Mutex::default(),
             named: Mutex::default(),
+            mru_copy: std::sync::atomic::AtomicUsize::new(0),
+            mru_class: std::sync::atomic::AtomicU64::new(0),
+            mru_seen: std::sync::atomic::AtomicU64::new(0),
+            mru_write: std::sync::atomic::AtomicBool::new(false),
             entries: Mutex::default(),
             away: Mutex::default(),
             has_away: std::sync::atomic::AtomicBool::new(false),

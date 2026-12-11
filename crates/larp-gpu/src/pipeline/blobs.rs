@@ -614,6 +614,11 @@ struct Counts {
     /// Entries in the writer's queue now, and the most at once.
     queue: AtomicU64,
     queue_peak: AtomicU64,
+    /// The bytes the queue held at its fullest, the blobs turned away for want of
+    /// room, and the time their makers spent waiting for room.
+    queue_bytes_peak: AtomicU64,
+    no_room: AtomicU64,
+    room_wait: Timed,
     write: Timed,
     get_blob: Timed,
     read: Timed,
@@ -638,6 +643,9 @@ static COUNTS: Counts = Counts {
     blob_failed: AtomicU64::new(0),
     queue: AtomicU64::new(0),
     queue_peak: AtomicU64::new(0),
+    queue_bytes_peak: AtomicU64::new(0),
+    no_room: AtomicU64::new(0),
+    room_wait: Timed::new(),
     write: Timed::new(),
     get_blob: Timed::new(),
     read: Timed::new(),
@@ -808,9 +816,126 @@ enum Job {
     Created,
 }
 
+/// What the writer's queue may hold at once, in bytes: an eighth of the commit
+/// headroom Windows reports, clamped between [`QUEUE_FLOOR`] and [`QUEUE_CAP`], and
+/// `QUEUE_CAP` when the headroom cannot be read.
+///
+/// The queue is a map of blobs held in this process' memory until the writer thread
+/// gets to each one, and on a cold start the makers outrun a disk by orders of
+/// magnitude: tens of thousands of blobs, tens of kilobytes each, all resident, on a
+/// PC that also needs somewhere to put the pipelines it is compiling. The cap turns
+/// that into a wait - and, for a thread that cannot wait, into a blob that is not
+/// kept.
+fn queue_cap(headroom: Option<u64>) -> u64 {
+    headroom.map_or(QUEUE_CAP, |h| (h / 8).clamp(QUEUE_FLOOR, QUEUE_CAP))
+}
+
+/// The most the writer's queue holds at once when there is room to hold it.
+const QUEUE_CAP: u64 = 256 << 20;
+/// The least it may be capped at, whatever the headroom says: below this a single
+/// large blob would never fit, and the queue would be a stream of refusals.
+const QUEUE_FLOOR: u64 = 16 << 20;
+
+/// How long a pipeline worker waits for room in the writer's queue before its blob is
+/// simply not kept. It bounds the wait where a writer has stopped or the disk is not
+/// answering. A blob not kept is compiled again by the next run, and in this one too
+/// for a pipeline made only for its blob and then released.
+const ROOM_PATIENCE: Duration = Duration::from_secs(5);
+
+thread_local! {
+    /// This thread is a pipeline worker, whose blobs may wait for room.
+    static WAITS_FOR_ROOM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Called by each pipeline worker as it starts: its blobs wait up to
+/// [`ROOM_PATIENCE`] for room in the writer's queue. Every other thread - a title
+/// thread making a pipeline that a draw is waiting for - waits for none, and its blob
+/// is not kept if there is no room right now.
+pub fn waits_for_room() {
+    WAITS_FOR_ROOM.set(true);
+}
+
+/// How long this thread's blobs wait for room: a worker's patience, and none for a
+/// thread whose caller is waiting for the pipeline itself.
+fn room_patience() -> Duration {
+    if WAITS_FOR_ROOM.get() { ROOM_PATIENCE } else { Duration::ZERO }
+}
+
+/// The bytes handed to the writer and not written yet, and the room the cap leaves.
+struct ByteGate {
+    bytes: Mutex<u64>,
+    room: std::sync::Condvar,
+}
+
+impl ByteGate {
+    const fn new() -> ByteGate {
+        ByteGate { bytes: Mutex::new(0), room: std::sync::Condvar::new() }
+    }
+
+    /// Counts `len` bytes once they fit under `cap`, waiting up to `patience` for the
+    /// writer to make room: whether they were. A queue holding nothing admits any
+    /// blob, so one larger than the cap is written rather than left waiting for room
+    /// that can never be made for it.
+    fn acquire(&self, len: u64, cap: u64, patience: Duration) -> bool {
+        let deadline = Instant::now() + patience;
+        let mut bytes = self.bytes.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if *bytes == 0 || bytes.saturating_add(len) <= cap {
+                *bytes += len;
+                return true;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            bytes = self.room.wait_timeout(bytes, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+
+    /// `len` bytes were written, or will never be: room for whoever waits.
+    fn release(&self, len: u64) {
+        let mut bytes = self.bytes.lock().unwrap_or_else(|e| e.into_inner());
+        *bytes = bytes.saturating_sub(len);
+        self.room.notify_all();
+    }
+
+    fn queued(&self) -> u64 {
+        *self.bytes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// The blobs' bytes in the writer's queue ([`ByteGate`]). One writer for the process,
+/// so one budget of room, whatever store a blob came from.
+static QUEUED_BYTES: ByteGate = ByteGate::new();
+
 /// Publishes the blob for this process and, when scoped, for later runs;
 /// with no folder for them, retained in process within a cap ([`retain`]).
 fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
+    // (Room is asked for before this thread takes the pending map, so the lookups of
+    // every other creating thread go on while this one waits: the thing in short
+    // supply is the writer, not the map.)
+    let gated = crate::harvest::on(crate::harvest::BLOB_QUEUE_GATE, true);
+    let len = blob.len() as u64;
+    if gated {
+        let cap = queue_cap(super::make::commit_headroom());
+        let began = Instant::now();
+        if !QUEUED_BYTES.acquire(len, cap, room_patience()) {
+            let waited = began.elapsed();
+            if waited >= Duration::from_millis(1) {
+                COUNTS.room_wait.add(waited);
+            }
+            if COUNTS.no_room.fetch_add(1, Relaxed) == 0 {
+                tracing::warn!(
+                    queued_mb = QUEUED_BYTES.queued() / 1_000_000,
+                    cap_mb = cap / 1_000_000,
+                    waited_ms = room_patience().as_millis() as u64,
+                    "pipeline blobs: the writer's queue had no room for a blob; it is not kept and is compiled again (the first; the counts line has them all)"
+                );
+            }
+            return;
+        }
+        COUNTS.queue_bytes_peak.fetch_max(QUEUED_BYTES.queued(), Relaxed);
+    }
     let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
     let Some(dir) = &store.entries else {
         let mut retained = store.retained.lock().unwrap_or_else(|e| e.into_inner());
@@ -828,6 +953,10 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
     }) {
         pending.remove(name);
         COUNTS.queue.fetch_sub(1, Relaxed);
+        if gated {
+            // (Never going to be written: the room is not held for it.)
+            QUEUED_BYTES.release(len);
+        }
     }
 }
 
@@ -844,6 +973,12 @@ pub(crate) fn queue_peak() -> u64 {
 
 /// Removes a completed job's blob if a later job has not replaced it.
 fn forget(pending: &Pending, name: &str, blob: &Arc<[u8]>) {
+    // (Written, or never going to be: either way its bytes are out of the queue, and
+    // whoever was waiting for room is woken. By the blob's own length, which a
+    // replacement under the same name does not change.)
+    if crate::harvest::on(crate::harvest::BLOB_QUEUE_GATE, true) {
+        QUEUED_BYTES.release(blob.len() as u64);
+    }
     let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
     if pending.get(name).is_some_and(|entry| Arc::ptr_eq(entry, blob)) {
         pending.remove(name);
@@ -987,6 +1122,9 @@ fn say(at: &str) {
         no_blob_from_host = COUNTS.blob_failed.load(Relaxed),
         queue_now = COUNTS.queue.load(Relaxed),
         queue_peak = COUNTS.queue_peak.load(Relaxed),
+        queue_bytes_peak_mb = format_args!("{:.1}", COUNTS.queue_bytes_peak.load(Relaxed) as f64 / 1e6),
+        no_room = COUNTS.no_room.load(Relaxed),
+        waits_for_room = %COUNTS.room_wait.text(),
         writes = %COUNTS.write.text(),
         get_cached_blob = %COUNTS.get_blob.text(),
         reads = %COUNTS.read.text(),

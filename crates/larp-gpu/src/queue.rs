@@ -312,6 +312,9 @@ fn submit_cut(this: This, lists: &[This]) {
             first < lists.len()
         )
     });
+    // Planned as groups, and only planned: see `host::sendprep`'s own text for
+    // what that means and why it is the honest first half of this feature.
+    crate::host::sendprep::report(&lists[..first]);
     if first > 0 && crate::host::late() {
         // Sent to the card and not waited for: their host sides are taken
         // from the title's lists (which it may reset before they have run)

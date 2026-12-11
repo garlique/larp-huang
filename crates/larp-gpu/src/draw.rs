@@ -9,7 +9,7 @@
 //! title sets it.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use larp_shader::{ResourceType, RootType, UsedResource};
 
@@ -40,19 +40,36 @@ enum Root {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct VertexView {
     address: u64,
     size: u32,
     stride: u32,
 }
 
+impl VertexView {
+    /// A view of `size` bytes of stride `stride` at `address`, for a test that
+    /// needs to hold one without reading anyone's memory.
+    #[cfg(test)]
+    pub(crate) const fn at(address: u64, size: u32, stride: u32) -> VertexView {
+        VertexView { address, size, stride }
+    }
+}
+
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct IndexView {
     address: u64,
     size: u32,
     format: u32,
+}
+
+impl IndexView {
+    /// A view of `size` bytes in `format` at `address`, for tests.
+    #[cfg(test)]
+    pub(crate) const fn at(address: u64, size: u32, format: u32) -> IndexView {
+        IndexView { address, size, format }
+    }
 }
 
 /// What a depth view does with its texture ([`depth_state`]): writes it
@@ -1626,12 +1643,52 @@ fn program_of(pipeline: usize, t: &crate::pipeline::Translated) -> String {
         .map_or_else(|| "?".to_owned(), |s| s.shader.hash.to_string())
 }
 
-/// Draws recorded on the host GPU since the last frame line.
-static DRAWN: AtomicU64 = AtomicU64::new(0);
+/// The two counts a recording thread bumps on every call it writes down.
+///
+/// Padded to a cache line each and spread over shards handed out one per thread:
+/// a single `AtomicU64` shared by the sixteen `larp-list-*` workers means every draw
+/// and every dispatch of a frame - two to four thousand of them - pulls the same line
+/// out of whichever core last touched it, which is a fetch-and-add that costs more the
+/// busier the recording gets. The shards never talk to each other; only the report
+/// sums them.
+#[repr(align(128))]
+struct DrawCounterShard {
+    drawn: AtomicU64,
+    dispatched: AtomicU64,
+}
+
+/// Shards of [`DrawCounterShard`]; a power of two so a thread's index is a mask.
+const DRAW_COUNTER_SHARDS: usize = 16;
+
+static DRAW_COUNTERS: [DrawCounterShard; DRAW_COUNTER_SHARDS] =
+    [const { DrawCounterShard { drawn: AtomicU64::new(0), dispatched: AtomicU64::new(0) } }; DRAW_COUNTER_SHARDS];
+
+/// This thread's shard, taken once: the thread does not change, and asking which one
+/// it is on every draw would be its own shared line.
+fn my_counter_shard() -> &'static DrawCounterShard {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static IDX: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    }
+    let idx = IDX.with(|c| {
+        let mut v = c.get();
+        if v == usize::MAX {
+            v = NEXT.fetch_add(1, Ordering::Relaxed) & (DRAW_COUNTER_SHARDS - 1);
+            c.set(v);
+        }
+        v
+    });
+    &DRAW_COUNTERS[idx]
+}
+
+#[inline]
+fn inc_drawn() {
+    my_counter_shard().drawn.fetch_add(1, Ordering::Relaxed);
+}
 
 /// Draws run on the host so far.
 pub(crate) fn drawn() -> u64 {
-    DRAWN.load(Ordering::Relaxed)
+    DRAW_COUNTERS.iter().map(|s| s.drawn.load(Ordering::Relaxed)).sum()
 }
 
 /// The draws traced since the last present (diagnostics builds, with
@@ -2090,11 +2147,46 @@ fn dropped(pipeline: usize) {
     }
 }
 
-/// Dispatches run on the host so far.
-static DISPATCHED: AtomicU64 = AtomicU64::new(0);
+#[inline]
+fn inc_dispatched() {
+    my_counter_shard().dispatched.fetch_add(1, Ordering::Relaxed);
+}
 
+/// Dispatches run on the host so far.
 pub(crate) fn dispatched() -> u64 {
-    DISPATCHED.load(Ordering::Relaxed)
+    DRAW_COUNTERS.iter().map(|s| s.dispatched.load(Ordering::Relaxed)).sum()
+}
+
+/// The padding and the per-thread hand-out must not lose a count: what a report reads
+/// is the sum of the shards, so eight threads adding four thousand each has to show as
+/// at least that many more draws and dispatches, whichever shard each one landed on.
+/// (At least, not exactly: other tests in the same process record draws too.)
+#[cfg(test)]
+#[test]
+fn every_draw_and_dispatch_a_thread_counts_reaches_the_sum_a_report_reads() {
+    const THREADS: usize = 8;
+    const EACH: usize = 4096;
+    let (drawn0, dispatched0) = (drawn(), dispatched());
+    let workers: Vec<_> = (0..THREADS)
+        .map(|_| {
+            std::thread::spawn(|| {
+                for _ in 0..EACH {
+                    inc_drawn();
+                    inc_dispatched();
+                }
+            })
+        })
+        .collect();
+    for w in workers {
+        w.join().unwrap();
+    }
+    let wanted = (THREADS * EACH) as u64;
+    assert!(drawn() - drawn0 >= wanted, "{} draws missing from the sum", wanted - (drawn() - drawn0));
+    assert!(
+        dispatched() - dispatched0 >= wanted,
+        "{} dispatches missing from the sum",
+        wanted - (dispatched() - dispatched0)
+    );
 }
 
 /// The host address of a root constant buffer view: its buffer's host
@@ -4637,7 +4729,7 @@ impl State {
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
-        DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        inc_dispatched();
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -5456,7 +5548,7 @@ impl State {
                     self.cells_after(list, cells);
                     #[cfg(feature = "diagnostics")]
                     self.note_views(list, false, None);
-                    DRAWN.fetch_add(1, Ordering::Relaxed);
+                    inc_drawn();
                     true
                 }
                 Err(_) => false,
@@ -6869,7 +6961,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            inc_drawn();
         }
         self.queried(list, ran);
         if !ran {
@@ -7169,7 +7261,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            inc_drawn();
         }
         self.queried(list, ran);
         if !ran {
@@ -7448,9 +7540,9 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
-            DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            inc_dispatched();
         } else {
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            inc_drawn();
         }
         true
     }

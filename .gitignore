@@ -4,3 +4,7 @@
 # Python bytecode from the tools/ scripts (measure, release) and their test suites.
 __pycache__/
 *.pyc
+
+# profile-guided optimisation: the raw counters an instrumented build leaves,
+# and the file merged from them. Neither is source and neither belongs in git.
+pgo/

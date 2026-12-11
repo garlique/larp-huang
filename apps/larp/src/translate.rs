@@ -220,6 +220,11 @@ pub fn run(
             std::thread::scope(|s| {
                 for _ in 0..threads.min(jobs.len()) {
                     s.spawn(|| {
+                        // (These threads make more pipelines than a disk can absorb
+                        // and nothing is waiting on them: their blobs wait for room
+                        // in the writer's queue rather than piling up in memory.
+                        // `larp_gpu::pipeline::waits_for_room`.)
+                        larp_gpu::pipeline::waits_for_room();
                         if larp_tracy::ON {
                             let n = named.fetch_add(1, Ordering::Relaxed);
                             larp_tracy::thread_name(&format!("larp-translate-{n}"));

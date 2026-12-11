@@ -3381,8 +3381,15 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             if updating && m.get(&job.dest).is_some_and(Structure::resized) {
                 C[C_UPDATE_RESIZED].fetch_add(1, Ordering::Relaxed);
             }
-            let (compacted, updated) =
-                if updating { (m.get(&job.dest).and_then(|s| s.compacted.clone()), slot) } else { (slot, None) };
+            let (compacted, updated, prev_compactable) = if updating {
+                let prev = m.get(&job.dest);
+                (prev.and_then(|s| s.compacted.clone()), slot, prev.is_some_and(|s| s.compactable))
+            } else {
+                (slot, None, false)
+            };
+            // (What the map keeps is the structure's eligibility, not this call's
+            // stripped flags: [`compactable_after_build`].)
+            let stored_compactable = compactable_after_build(flags, updating, prev_compactable);
             put(
                 m,
                 job.dest,
@@ -3399,7 +3406,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     holds,
                     range,
                     ranges,
-                    compactable,
+                    compactable: stored_compactable,
                     compacted,
                     updated,
                 },
@@ -3542,6 +3549,21 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
 
 /// D3D12's (and the title's build descriptions') `ALLOW_COMPACTION` build flag.
 const ALLOW_COMPACTION: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 as u32;
+
+/// Whether a structure stays eligible for `COMPACT` copies after a build or an
+/// in-place update.
+///
+/// An in-place update's call has `ALLOW_COMPACTION` stripped - the prebuild of an
+/// update gives no compacted-size query to do anything with, and asking the driver
+/// for one on an update is a documented NVIDIA hang - but the structure still
+/// stands on the full build that was compactable, and its compacted size qword is
+/// that build's. Call it not-compactable and the title's later compaction copy is
+/// refused as unflagged, or made as a full-size copy larger than the range it is
+/// given: the visible form of that is the title's own geometry - a car shot at or
+/// crashed into - vanishing, and refusals counted against the ray-tracing budget.
+fn compactable_after_build(flags: u32, updating: bool, prev_compactable: bool) -> bool {
+    flags & ALLOW_COMPACTION != 0 || (updating && prev_compactable)
+}
 
 /// A [`PostBuild`] of `qwords` qwords, zeroed; `None` (counted: no buffer) when it cannot be
 /// made, and then the call's structures have no compacted size.
@@ -5426,6 +5448,20 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod live_parts_tests {
+    /// An in-place update keeps the eligibility of the full build it stands on,
+    /// and does not borrow one from whatever else was there: the flag the update
+    /// call carries is stripped by design, so the map's record is the only truth
+    /// about whether the structure's compacted size exists.
+    #[test]
+    fn in_place_update_preserves_prior_compactability() {
+        use super::{compactable_after_build, ALLOW_COMPACTION};
+        assert!(compactable_after_build(ALLOW_COMPACTION, false, false), "a full build with the flag");
+        assert!(compactable_after_build(0, true, true), "an update of a compactable structure stays compactable");
+        assert!(!compactable_after_build(0, true, false), "an update of one that never was stays not");
+        assert!(!compactable_after_build(0, false, true), "a fresh build without the flag is not, whatever stood there");
+        assert!(compactable_after_build(ALLOW_COMPACTION, true, false), "an update that does carry the flag is compactable");
+    }
+
     use super::live_parts;
 
     #[test]

@@ -36,6 +36,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::Shader;
+use super::cullchain;
 use super::host::{GraphicsState, HostPipeline};
 
 /// What a host pipeline is made from, and the host pipeline once made.
@@ -590,6 +591,13 @@ pub fn configure_graphics_pipeline_residency(keep: bool) {
     }
 }
 
+/// The commit headroom Windows reports for this machine, or `None` when it cannot
+/// be read: what the pipeline blob writer's queue caps the bytes it holds at
+/// ([`super::blobs::queue_cap`]).
+pub(crate) fn commit_headroom() -> Option<u64> {
+    SystemCommit::sample().map(|commit| commit.headroom())
+}
+
 fn keep_graphics_pipelines() -> bool {
     KEEP_GRAPHICS_PIPELINES.get().copied().unwrap_or(false)
 }
@@ -802,7 +810,11 @@ fn pipeline_wait_budget() -> Option<Duration> {
 fn waits_for_all() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = HEARTBEAT.load(Ordering::Relaxed) != 0;
+        // (A build whose watchdog is fed can afford the wait. LARP_WAIT_PIPELINES
+        // says take it anyway, which is the only way to compare waiting with not
+        // waiting on one build of one title.)
+        let on = HEARTBEAT.load(Ordering::Relaxed) != 0
+            || crate::harvest::on(crate::harvest::WAIT_PIPELINES, false);
         tracing::info!(
             on,
             "pipelines: draws and dispatches wait for every pipeline being made, however long (where the title's \
@@ -1326,7 +1338,13 @@ fn queue(p: &Arc<Pending>) {
     // One made and released already has its blob: its first draw makes it,
     // unless the title created it during its world's load: a blob on disk
     // is not a live pipeline, so that one is made and kept now.
-    if queue_skips_warmed(p.warmed.load(Ordering::Relaxed), p.world.load(Ordering::Relaxed)) {
+    if queue_skips_warmed(p.warmed.load(Ordering::Relaxed), p.world.load(Ordering::Relaxed))
+        // A pipeline of the culling chain is queued now rather than left to its
+        // first draw: it is entered once a frame from the title's own sequence,
+        // and a frame that finds it unmade runs its dispatches on the counts the
+        // programs before it did not write (crate::pipeline::cullchain).
+        && !(cullchain::asked() && cullchain::of(&p.shaders))
+    {
         return;
     }
     if super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
@@ -1340,11 +1358,25 @@ fn queue_skips_warmed(warmed: bool, world: bool) -> bool {
     warmed && !world
 }
 
+/// `LARP_LAZY_PIPELINES=1`: make only the pipelines a draw or dispatch asks for.
+/// The listed preload and the queueing at creation both stop, so a run reaches the
+/// frame it is being rebuilt for in about a minute instead of after a batch of tens
+/// of thousands of compiles - a development switch for compiler work. Every
+/// pipeline it does not make at creation is made by the first draw that wants it,
+/// with the wait [`waits_for_all`] gives it, so the picture is right and the first
+/// frames of new territory are the ones that pay.
+fn lazy_pipelines() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::harvest::on(crate::harvest::LAZY_PIPELINES, false))
+}
+
 /// At the title's creation of a pipeline: the one with its key, queued for
 /// the workers. The first creation starts the listed ones ([`listed`]).
 pub(crate) fn created(p: Pending) -> Arc<Pending> {
     static LISTED: std::sync::Once = std::sync::Once::new();
-    LISTED.call_once(listed);
+    if !lazy_pipelines() {
+        LISTED.call_once(listed);
+    }
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
     // The world's load (after the menu's hold, before the render phases):
@@ -1365,7 +1397,9 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     {
         p.world.store(true, Ordering::Relaxed);
     }
-    queue(&p);
+    if !lazy_pipelines() {
+        queue(&p);
+    }
     // `LARP_QUAD_PREWARM`: a creation before the render phases (the menu's
     // set, the world's load) has its quad mask variant queued with it, so
     // that the hold and the load make both, and keep it (`keeps_quad_variant`,
@@ -1656,9 +1690,21 @@ fn finished() {
 /// the batch since the queue was last empty (while the title is held, and
 /// later for a batch of [`SHOWN_FROM`] or more), and that ends the hold.
 fn progress() {
+    // The driver's and D3D12's own compile threads, put where the run's phase wants
+    // them, on a thread of their own. Not on this one: this thread holds the title at
+    // its menu and asks for the progress panel, and the sweep has to ask Windows where
+    // every thread of this process started - a query that takes the loader lock, which
+    // the shader and driver work down the page holds. Called from here, a sweep that
+    // waits on the loader stopped the hold from ever ending and took the panel with it.
+    crate::nvcompiler::start();
     /// A batch smaller than this after the hold is not shown: a handful
     /// made in play would flash the bar.
     const SHOWN_FROM: u64 = 10;
+    /// How often the hold is said in the log, whatever the overlay does with it.
+    const HOLD_LINE_EVERY: Duration = Duration::from_secs(30);
+    /// How often the whole state of the batch is said, hold or no hold: which lane
+    /// the pipelines are sitting in is the question when no panel asks to show.
+    const HOLD_STATE_EVERY: Duration = Duration::from_secs(5);
     let spawned = std::thread::Builder::new().name("larp-pipelines-progress".into()).spawn(|| {
         // What was finished when the batch began, and since when the queue is empty.
         let mut batch_from = FINISHED.load(Ordering::Relaxed);
@@ -1668,13 +1714,21 @@ fn progress() {
         let mut shown: Option<(u64, u64, bool)> = None;
         let mut last_commit_sample = Instant::now();
         let mut commit_warning_active = false;
+        // The last line about the hold, and when this thread started: a hold with
+        // nothing to read is indistinguishable from a hang, and a cold shader cache -
+        // a changed translation key, a cleared cache, a new driver - turns a batch
+        // that finishes in a quarter of a minute into one that runs for ten.
+        let began = Instant::now();
+        let mut last_hold_line = Instant::now();
+        let mut last_state_line = Instant::now();
         loop {
             std::thread::sleep(Duration::from_millis(250));
-            if (keep_graphics_pipelines() || keep_drawn_pipelines_enabled())
+            if (keep_graphics_pipelines() || keep_drawn_pipelines_enabled() || throttle_asked())
                 && last_commit_sample.elapsed() >= COMMIT_SAMPLE_INTERVAL
             {
                 last_commit_sample = Instant::now();
                 if let Some(commit) = SystemCommit::sample() {
+                    note_throttled(commit.headroom(), commit.limit);
                     if keep_graphics_pipelines() {
                         let low = commit.headroom() < LOW_COMMIT_HEADROOM_BYTES;
                         if low && !commit_warning_active {
@@ -1694,6 +1748,34 @@ fn progress() {
             let loaded = super::blobs::LOADED.load(Ordering::Relaxed).saturating_sub(batch_loaded_from);
             let loading_cache = loaded > 0 && loaded >= compiled;
             let hold = HOLD.load(Ordering::Relaxed);
+            if last_state_line.elapsed() >= HOLD_STATE_EVERY && (hold || waiting != 0 || made != 0) {
+                last_state_line = Instant::now();
+                let [compute, queued, requested] = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).depth();
+                tracing::info!(
+                    hold,
+                    waiting,
+                    made,
+                    of,
+                    compute_queued = compute,
+                    queued,
+                    requested,
+                    loaded,
+                    compiled,
+                    s = began.elapsed().as_secs(),
+                    "pipelines: where the batch stands"
+                );
+            }
+            if hold && last_hold_line.elapsed() >= HOLD_LINE_EVERY {
+                last_hold_line = Instant::now();
+                tracing::info!(
+                    made,
+                    waiting,
+                    loaded,
+                    compiled,
+                    s = began.elapsed().as_secs(),
+                    "pipelines: the title stands at its menu, held, while these are made"
+                );
+            }
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
@@ -1745,8 +1827,14 @@ fn progress() {
                 empty_since = None;
             }
             if (hold || of >= SHOWN_FROM) && shown != Some((made, of, loading_cache)) {
+                let first = shown.is_none();
                 shown = Some((made, of, loading_cache));
                 crate::overlay::show_at_top(progress_panel(made, of, loading_cache));
+                if first {
+                    // (Once, not per redraw: whether the layer was ever asked for the
+                    // panel is the first question when a run shows no panel at all.)
+                    tracing::info!(made, of, loading_cache, "pipelines: the progress panel is asked to show");
+                }
             }
         }
     });
@@ -1886,6 +1974,19 @@ struct Queue {
 }
 
 impl Queue {
+    /// What is in the queue itself, by lane: the state line the hold prints
+    /// ([`progress`]) needs this beside [`WAITING`], because a batch that is queued
+    /// and never starts - which is the failure where the title stands at its menu
+    /// with no panel and nothing to read - shows as deep lanes and an empty
+    /// [`WAITING`], and nothing else about the run says so.
+    fn depth(&self) -> [u64; 3] {
+        [
+            self.compute_queued.len() as u64,
+            self.queued.len() as u64,
+            self.requested.len() as u64,
+        ]
+    }
+
     const fn new() -> Self {
         Self {
             compute_queued: VecDeque::new(),
@@ -2127,6 +2228,97 @@ fn worker_stack() -> Option<usize> {
     }
 }
 
+/// Whether the pipeline workers stop taking new compiles while Windows is short
+/// of commit headroom (`LARP_PIPELINE_THROTTLE=0` makes them go on anyway).
+///
+/// A driver compile is not cheap with its own memory: the working set of the
+/// concurrent compiles [`memory_cap`] counts out is what pushes a 16 or 32 GiB PC
+/// into the pagefile, and past that into `os error 1455` - "The paging file is
+/// too small for this operation to complete" - which kills the run in the middle
+/// of a load screen with everything on disk intact. Those compiles are also the
+/// slowest thing to redo, so a worker that dies taking one out makes the load
+/// longer *and* risks the run. Pausing costs seconds of a load that is already
+/// happening; continuing costs the run.
+fn throttle_asked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_throttle(std::env::var("LARP_PIPELINE_THROTTLE").ok().as_deref()))
+}
+
+/// `LARP_PIPELINE_THROTTLE` as read from `value`: on unless the off words say
+/// otherwise; anything that is not a word is on, with a line, because the default
+/// is the one that does not lose a run.
+fn parse_throttle(value: Option<&str>) -> bool {
+    crate::harvest::decide(value, true, crate::harvest::master())
+}
+
+/// Whether the headroom Windows reports is too little for another compile to be
+/// worth starting.
+///
+/// Not a fixed number. A machine that runs this title at 130 to 150 GiB of committed
+/// memory sits at a couple of GiB of headroom *all day*, and a floor of
+/// [`LOW_COMMIT_HEADROOM_BYTES`] - eight, which is what this used - declares such a
+/// machine out of memory from its first frame and stops every compile forever: the
+/// batch never drains, the first screen never ends. So the floor is a sixty-fourth of
+/// what the machine can commit, clamped to at least 1 GiB (below that a driver compile
+/// is genuinely the thing that kills the run) and at most the old eight.
+fn throttled_by(headroom: u64, limit: u64) -> bool {
+    headroom < throttle_floor(limit)
+}
+
+/// The floor [`throttled_by`] compares the headroom to, for a machine that can commit
+/// `limit` bytes.
+fn throttle_floor(limit: u64) -> u64 {
+    (limit / 64).clamp(1 << 30, LOW_COMMIT_HEADROOM_BYTES)
+}
+
+/// Whether lane `i` may take the next pipeline. While the brake is on, only lane 0
+/// may: every lane waiting is what this used to be, and on a machine that lives under
+/// the floor for a whole run that is not a brake but a full stop with no timeout to
+/// end it - the title sits at its first screen forever, which reads as a hang. One
+/// lane going is still the bound on what the memory is asked for, and a load that
+/// finishes.
+fn lane_may_compile(i: usize, throttled: bool) -> bool {
+    !throttled || i == 0
+}
+
+/// Set while the PC is short of headroom; read by every worker before it takes
+/// the next pipeline.
+static THROTTLED: AtomicBool = AtomicBool::new(false);
+
+/// How many times a worker gave a compile back rather than take it while the PC
+/// was short: the number that says the brake bit, and how often.
+static PAUSED: AtomicU64 = AtomicU64::new(0);
+
+/// How long a throttled worker waits before looking again: long enough that the
+/// wait is not a spin, short enough that headroom coming back is noticed in the
+/// same breath rather than the next load.
+const THROTTLE_PAUSE: Duration = Duration::from_millis(250);
+
+/// Records what the commit sample says, and says once each way when the brake
+/// goes on and off: a load that takes longer than usual should be able to say
+/// why it did.
+fn note_throttled(headroom: u64, limit: u64) {
+    let low = throttled_by(headroom, limit);
+    let was = THROTTLED.swap(low, Ordering::Relaxed);
+    if was == low {
+        return;
+    }
+    let paused = PAUSED.load(Ordering::Relaxed);
+    match low {
+        true => tracing::info!(
+            headroom_mib = headroom >> 20,
+            limit_mib = limit >> 20,
+            floor_mib = throttle_floor(limit) >> 20,
+            "host pipeline workers: the PC is short of commit headroom for its size, all but one worker waits (LARP_PIPELINE_THROTTLE=0 makes them go on)"
+        ),
+        false => tracing::info!(
+            headroom_mib = headroom >> 20,
+            paused,
+            "host pipeline workers: headroom back, compiles go on"
+        ),
+    }
+}
+
 /// Starts the workers ([`worker_count`]) on first use.
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
@@ -2140,6 +2332,11 @@ fn workers() -> bool {
             }
             let spawned = builder.spawn(move || {
                     register_worker(i);
+                    keep_unthrottled();                    // (A worker's blob may wait for room in the writer's queue:
+                    // this thread has nothing else to do, and no draw is standing
+                    // on the pipeline whose blob it is handing over.
+                    // `super::blobs::waits_for_room`.)
+                    super::blobs::waits_for_room();
                     // Its lock and mark ([`PRIORITY_LOCKS`], [`BOOSTED`]); a
                     // worker past them has its own, which no waiter raises by.
                     let spare = (Mutex::new(()), AtomicU8::new(BOOST_NONE));
@@ -2153,6 +2350,19 @@ fn workers() -> bool {
                             QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(i);
                             WORKERS.fetch_sub(1, Ordering::Relaxed);
                             return;
+                        }
+                        // Short of commit headroom for the machine's size: all but
+                        // one lane wait. Every lane waiting is what this used to do,
+                        // and on a PC whose headroom sits under the floor for the
+                        // whole run that is not a brake but a full stop - the batch
+                        // never drains, the title never leaves its first screen, and
+                        // there is no timeout that ends it. One compile at a time is
+                        // still the bound the memory is being asked for, and it is a
+                        // load that finishes.
+                        if throttle_asked() && !lane_may_compile(i, THROTTLED.load(Ordering::Relaxed)) {
+                            PAUSED.fetch_add(1, Ordering::Relaxed);
+                            std::thread::sleep(THROTTLE_PAUSE);
+                            continue;
                         }
                         let asked = Instant::now();
                         let p = next(i);
@@ -2265,6 +2475,52 @@ fn worker_id(i: usize) -> u32 {
     u32::try_from(i + 1).unwrap_or(u32::MAX)
 }
 
+/// Keeps this compile worker out of Windows' background-CPU lane.
+///
+/// A thread that is not the foreground window's is a candidate for EcoQoS: the
+/// scheduler moves it to the slow end of the machine, and a pool of workers that
+/// all compile pipelines at once is exactly the shape Windows reads as
+/// background work. The process-wide claim
+/// (`larp-hle::runtime::use_console_timers`) is not enough on its own, because
+/// Windows keeps a per-thread claim too, and a thread that inherits the state
+/// while the window is hidden keeps it after the window returns - which is the
+/// Alt-Tab-in-the-middle-of-a-warm-start report, with the compile of a few
+/// thousand pipelines taking minutes instead of seconds.
+///
+/// Claims the throttle for this thread and refuses it; the priority of the same
+/// thread is [`set_own_thread_priority`], which is a different dial (whose lane,
+/// not whether it is slowed at all) and is why both are set here.
+fn keep_unthrottled() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadInformation, THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE,
+        ThreadPowerThrottling,
+    };
+    let keep = THREAD_POWER_THROTTLING_STATE {
+        Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: 0,
+    };
+    // SAFETY: a plain per-thread setting on this thread's own pseudo handle;
+    // `keep` outlives the call.
+    let kept = unsafe {
+        SetThreadInformation(
+            GetCurrentThread(),
+            ThreadPowerThrottling,
+            (&raw const keep).cast(),
+            size_of_val(&keep) as u32,
+        )
+    };
+    if kept == 0 {
+        // A host that will not take the claim still runs the worker; the frame
+        // is only slower, and once, on this line rather than every compile.
+        tracing::debug!(
+            error = %std::io::Error::last_os_error(),
+            "pipelines: the host refused to unthrottle a compile thread; it may run in the background lane"
+        );
+    }
+}
+
 /// Sets the calling worker's own priority: normal, or below normal.
 /// Whether it was set.
 fn set_own_thread_priority(normal: bool) -> bool {
@@ -2274,6 +2530,14 @@ fn set_own_thread_priority(normal: bool) -> bool {
     let priority = if normal { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL };
     // SAFETY: a plain call on our own thread's pseudo handle.
     unsafe { SetThreadPriority(GetCurrentThread(), priority) != 0 }
+}
+
+/// Puts the calling thread below the title's own: what the pipeline workers do
+/// while the title is being played, and what the translate threads of
+/// [`crate::list::thin_pool`] do, because that work would otherwise have happened
+/// on a title thread and taking a core from the title's frame is not a win.
+pub(crate) fn set_own_below_normal() {
+    set_own_thread_priority(false);
 }
 
 /// Keeps worker `i`'s thread handle for [`boost_maker`] (on the worker's own thread).
@@ -2565,6 +2829,16 @@ fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
 
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
+        // The culling chain is made whatever a switch named out: nothing draws
+        // those programs, so the only thing that says whether they are needed is
+        // the frame's indirect counts, and leaving one out is trees and props
+        // running on another frame's numbers (crate::pipeline::cullchain).
+        if cullchain::asked() && cullchain::of(shaders) {
+            if let Some(name) = shaders.iter().find_map(|s| cullchain::name(&s.container)) {
+                cullchain::note_left_out_asked(name);
+            }
+            return None;
+        }
         return Some("named in LARP_LEAVE_OUT");
     }
     if amd_glass_left_out(shaders) {
@@ -2616,6 +2890,60 @@ fn flushed(queued: u64, waited: Duration, limit: Duration) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// The brake is on by default and the off word has to be an off word: a
+    /// value nobody meant (an empty `set LARP_PIPELINE_THROTTLE=` from cmd, a
+    /// typo) keeps the behaviour that does not lose a run.
+    #[test]
+    fn the_commit_brake_is_asked_for_to_be_taken_away() {
+        assert!(parse_throttle(None), "unset: the workers wait");
+        assert!(parse_throttle(Some("")), "empty is as unset");
+        assert!(parse_throttle(Some(" on ")), "the on words, as every switch reads them");
+        assert!(parse_throttle(Some("yes")));
+        assert!(parse_throttle(Some("nonsense")), "a word nobody meant keeps the brake on");
+        assert!(!parse_throttle(Some("0")));
+        assert!(!parse_throttle(Some("OFF")));
+        assert!(!parse_throttle(Some("no")));
+        assert!(throttled_by(throttle_floor(64 << 30) - 1, 64 << 30), "one byte under the floor brakes");
+        assert!(!throttled_by(throttle_floor(64 << 30), 64 << 30), "at the floor it does not");
+        assert!(!throttled_by(u64::MAX, 64 << 30), "a PC with room compiles");
+    }
+
+    /// The floor is the machine's own commit limit, not a fixed number: a PC that
+    /// runs this title at 130 to 150 GiB of committed memory lives at a couple of
+    /// GiB of headroom for the whole run, and an absolute 8 GiB floor declared such
+    /// a machine out of memory from its first frame - every worker parked, the batch
+    /// never draining, the title never leaving its first screen. Clamped at both
+    /// ends: at least 1 GiB (below that a driver compile really is the thing that
+    /// kills a run), at most the old 8.
+    #[test]
+    fn the_commit_brake_is_measured_against_the_machine_that_runs_it() {
+        let gib = 1 << 30;
+        // The machine that broke: a 142 GiB commit limit, ~3 GiB of headroom all day.
+        let big = 142 * gib;
+        assert_eq!(throttle_floor(big), 142 * gib / 64, "a sixty-fourth of what it can commit");
+        assert!(!throttled_by(3 * gib, big), "3 GiB of headroom on a 142 GiB machine compiles");
+        // A small PC keeps a real floor: one sixty-fourth of 20 GiB is 320 MiB, and
+        // that is too little to stop at.
+        let small = 20 * gib;
+        assert_eq!(throttle_floor(small), gib, "and never below a gigabyte");
+        assert!(throttled_by(512 * gib / 1024, small), "half a gigabyte on a 20 GiB machine waits");
+        // A server-sized commit limit does not lift the ceiling to someone else's
+        // memory: the old eight gib still bounds it.
+        let server = 4096 * gib;
+        assert_eq!(throttle_floor(server), LOW_COMMIT_HEADROOM_BYTES, "and never above the eight");
+        assert!(throttled_by(4 * gib, server), "4 GiB on a server-sized limit waits");
+    }
+
+    /// Under the brake one lane still compiles, and it is always the same one: a
+    /// batch that never drains is not a slow load but a hung run, and the switch
+    /// taking the brake away has to let every lane back.
+    #[test]
+    fn one_lane_always_compiles_under_the_brake() {
+        assert!(lane_may_compile(0, false) && lane_may_compile(5, false), "no brake: every lane");
+        assert!(lane_may_compile(0, true), "brake: lane 0 goes on");
+        assert!(!lane_may_compile(1, true) && !lane_may_compile(7, true), "brake: the rest wait");
+    }
+
     use super::*;
 
     #[test]

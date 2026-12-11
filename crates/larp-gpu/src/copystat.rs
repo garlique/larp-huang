@@ -134,6 +134,12 @@ pub(crate) enum C {
     TimedOutsideFirstUs,
     /// Timing run: commands past a list's timestamps (not timed).
     UntimedCommands,
+    /// Takes of the fed heap's one lock that had to wait, and the time waited
+    /// (`crate::heapfeed`): the number that says whether the feed's serialising
+    /// of announcements costs the frame anything, and so whether its shards
+    /// would buy a frame or only a more complicated feed.
+    FeedLockWaits,
+    FeedLockUs,
 }
 const COUNTERS: usize = 80;
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
@@ -1117,11 +1123,13 @@ pub(crate) fn log(frames: f64) {
         .collect();
     let mb = |v: f64| v / 1e6;
     let ms = |v: f64| v / 1e3;
+    let cold = crate::shadow::cold_skip_since_line();
     tracing::debug!(
         "copies per frame: {:.1} submissions; {:.0} title copies {:.1} MB; {:.0} refreshes {:.1} MB, \
          {:.0} skipped {:.1} MB; {:.0} runs {:.1} ms; {:.0} queries {:.2} ms, moves {:.2} ms, \
          {:.2} MB unmapped; {:.0} page faults; {:.0} watches {:.2} ms, {:.1} MB checked, {:.1} MB \
-         unchanged; {:.1} fallbacks; {:.0} guard faults",
+         unchanged; {:.1} fallbacks; {:.0} guard faults; feed lock {:.0} waits {:.2} ms; \
+         cold skip {:.0} pages walked {:.0} passed over, {:.0} cut to 4 KiB runs",
         c[C::Submissions as usize],
         c[C::Copies as usize],
         mb(c[C::CopyBytes as usize]),
@@ -1142,6 +1150,14 @@ pub(crate) fn log(frames: f64) {
         mb(c[C::Unchanged as usize]),
         c[C::Fallbacks as usize],
         c[C::GuardFaults as usize],
+        c[C::FeedLockWaits as usize],
+        ms(c[C::FeedLockUs as usize]),
+        // (Taken once, and reset by taking: pages the shadow refreshes walked, and
+        // pages they passed over because that chunk's journal mark had not moved
+        // since a walk left the copy's pages of it fresh.)
+        cold.0 as f64 / frames,
+        cold.1 as f64 / frames,
+        cold.2 as f64 / frames,
     );
     tracing::debug!(
         "recording per frame ({frames:.0} frames): {:.0} list calls {:.1} ms (all recording \

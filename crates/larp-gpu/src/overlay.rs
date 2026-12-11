@@ -188,6 +188,11 @@ fn put(place: Place, panel: Panel) {
 fn put_content(place: Place, panel: Content) {
     let slot = &SLOTS[place as usize];
     let number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
+    if !slot.shown.load(Ordering::Acquire) {
+        // (Once per showing, not once per redraw: the progress panel is put again
+        // whenever its count moves.)
+        tracing::debug!(place = place as u8, number, "overlay: a panel is asked to show");
+    }
     *slot.panel.lock().unwrap_or_else(|e| e.into_inner()) = Some((number, panel));
     let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
     slot.shown.store(true, Ordering::Release);
@@ -970,13 +975,68 @@ mod copy {
         width: u32,
         height: u32,
     ) -> Option<Vec<ID3D12Resource>> {
-        let texel = texel(format)?;
+        let texel = match texel(format) {
+            Some(t) => t,
+            None => {
+                // (A panel that shows and is never copied is invisible and silent, and
+                // an unknown back-buffer layout is one of the two ways that happens.
+                // Said once per format, because a present runs sixty times a second.)
+                unknown_format(format.0);
+                return None;
+            }
+        };
         let buffers: Vec<ID3D12Resource> = PLACES
             .iter()
             .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
-            .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place))
+            .filter_map(|&place| {
+                let drawn = record_one(host, list, back, format, texel, width, height, place);
+                painted(place, drawn.is_some(), format.0, width, height);
+                drawn
+            })
             .collect();
         (!buffers.is_empty()).then_some(buffers)
+    }
+
+    /// The panels' whole absence has two other causes besides nobody asking for them:
+    /// a back-buffer layout [`texel`] does not know, and a place whose copy is refused
+    /// every present. Both are said once each, at WARN, because a run that shows no
+    /// panel has nothing else in its log to say why - which is how a missing progress
+    /// panel became an afternoon of guessing.
+    fn unknown_format(format: i32) {
+        static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 {
+            tracing::warn!(format, "overlay: no panel can be copied into a back buffer of this format");
+        }
+    }
+
+    /// Each place's first copy, and a copy that stops after having worked: which
+    /// panel was asked for, and what the back buffer was.
+    ///
+    /// A present that copies nothing is normal, and the first thing I said about it
+    /// was wrong: `record_one` returns nothing whenever the panel's number has not
+    /// changed since the last draw, and for the performance panel whenever its paint
+    /// thread has not produced a picture yet (twice a second, against sixty presents).
+    /// So a refusal before anything ever copied is debug noise, and only a refusal
+    /// *after* this place has painted is worth a WARN: that is a panel that was on
+    /// screen and stopped being.
+    fn painted(place: Place, ok: bool, format: i32, width: u32, height: u32) {
+        use std::sync::atomic::Ordering::Relaxed;
+        static COPIED: [std::sync::atomic::AtomicBool; 3] =
+            [const { std::sync::atomic::AtomicBool::new(false) }; 3];
+        static WARNED: [std::sync::atomic::AtomicBool; 3] =
+            [const { std::sync::atomic::AtomicBool::new(false) }; 3];
+        let what = ["the middle", "the corner", "the top"][place as usize];
+        if ok {
+            if !COPIED[place as usize].swap(true, Relaxed) {
+                tracing::info!(place = what, format, width, height, "overlay: the panel here was copied into the back buffer");
+            }
+            return;
+        }
+        if COPIED[place as usize].load(Relaxed) && !WARNED[place as usize].swap(true, Relaxed) {
+            tracing::warn!(place = what, format, width, height, "overlay: the panel here painted and no longer copies");
+        } else {
+            tracing::debug!(place = what, "overlay: nothing new to copy for the panel here this present");
+        }
     }
 
     /// [`record`] for the panel at `place`.

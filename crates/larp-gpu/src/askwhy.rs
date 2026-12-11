@@ -91,7 +91,10 @@ const WHO_WORDS: [&str; WHOS] = [
 /// outside diagnostics builds.
 #[derive(Clone, Copy)]
 pub(crate) struct Ask {
-    #[cfg(feature = "diagnostics")]
+    /// Kept in every build, not only the diagnostics one: which kind of use a
+    /// refresh is decides policy as well as reporting - a copy that only ever has
+    /// bytes moved into it is not one the card would want closer
+    /// (`crate::cardmem::placeline`).
     who: Who,
     /// `u64::MAX`: unknown.
     #[cfg(feature = "diagnostics")]
@@ -108,8 +111,8 @@ impl Ask {
     #[cfg(not(feature = "diagnostics"))]
     #[inline]
     pub(crate) fn new(who: Who, declared: Option<u64>) -> Ask {
-        let _ = (who, declared);
-        Ask {}
+        let _ = declared;
+        Ask { who }
     }
 
     /// Declaring `bytes`.
@@ -131,7 +134,7 @@ impl Ask {
     }
 
     /// Who asked.
-    #[cfg(feature = "diagnostics")]
+    #[inline]
     pub(crate) fn who(&self) -> Who {
         self.who
     }

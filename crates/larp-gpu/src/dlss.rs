@@ -1441,6 +1441,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let scale: [f32; 2] = [read(desc, 0x170), read(desc, 0x174)];
     let render: [u32; 2] = [read(desc, 0x178), read(desc, 0x17C)];
     let upscale: [u32; 2] = [read(desc, 0x180), read(desc, 0x184)];
+    // What the upscaler is scaling between, for the samplers made from now on
+    // (crate::mipbias): the title's own bias is tuned for the console's fixed
+    // pair, and the player's render scale is not that pair.
+    crate::mipbias::note_scale(render, upscale);
     let frame_ms: f32 = read(desc, 0x190);
     let pre_exposure: f32 = read(desc, 0x194);
     let reset = read::<u8>(desc, 0x198) != 0;

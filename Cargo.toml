@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*", "apps/*"]
 
 [workspace.package]
-version = "0.51.0"
+version = "0.52.2"
 edition = "2024"
 rust-version = "1.88"
 license = "GPL-3.0-or-later"
@@ -96,3 +96,13 @@ inherits = "release"
 # folder beside release and diag.
 [profile.tracy]
 inherits = "release"
+# The harvest build: the same release code generation with the link-time
+# optimisation complete rather than thin, and one code-generation unit. This is
+# the shape the performance forks this branch reads build theirs with, and it is
+# a measurement rather than a release: it lives in its own folder so it never
+# evicts the release build (`cargo build --profile harvest -p larp`), it links in
+# one unit and so takes minutes longer, and every user still gets `release`.
+[profile.harvest]
+inherits = "release"
+lto = "fat"
+codegen-units = 1

@@ -948,6 +948,35 @@ extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Pipeline>(this)
 }
 
+/// One more reference on a title pipeline object, and one less.
+///
+/// A call written down for one of our translate threads carries the pipeline's
+/// pointer across the gap between the title making the call and the call being run,
+/// and at its last reference the boxed object is freed
+/// ([`object::release_boxed`]): without a reference of its own, that pointer can
+/// arrive at a thread that no longer has an object behind it. The pin is what keeps
+/// it alive to the replay, and giving it back goes through the object's own release,
+/// so if the title let go in the meantime this is the reference that ends it -
+/// exactly what would have happened had the title released after the call rather
+/// than before it.
+///
+/// A replay that panics part-way leaves the references of the calls it did not
+/// reach pinned, which is a leaked object and not a use-after-free: the conservative
+/// direction, and the one the panic path of a submit already chooses.
+pub(crate) fn pin(this: crate::object::This) {
+    if !this.is_null() {
+        object::add_ref(this);
+    }
+}
+
+/// [`pin`]'s other half; see it for why this is the object's own release and not a
+/// bare decrement of the count.
+pub(crate) fn unpin(this: crate::object::This) {
+    if !this.is_null() {
+        object::release_boxed::<Pipeline>(this);
+    }
+}
+
 /// IUnknown 3, object 4, device child 1, pipeline 3.
 static FUNCTIONS: Table<24> = {
     let mut f = object::d3d12_object(object::missing_table::<PIPELINE, 24>());
@@ -958,11 +987,13 @@ static FUNCTIONS: Table<24> = {
 };
 
 mod blobs;
+mod cullchain;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod created;
 pub(crate) mod host;
 mod known;
 mod make;
+pub(crate) use make::set_own_below_normal;
 mod manifest;
 pub(crate) mod samplers;
 
@@ -984,6 +1015,13 @@ pub(crate) fn removal_note() -> String {
 pub fn stacks_at_stall(dump: fn()) {
     crate::stall::stacks_with(dump);
 }
+
+/// A thread whose pipelines' blobs go to the writer thread may wait for room in that
+/// queue: the pipeline workers call it themselves as they start, and the offline
+/// preparation (`apps/larp`'s `translate --pipelines`) calls it for its own threads.
+/// Every other thread - a title thread whose draw is waiting on the pipeline - waits
+/// for none, and its blob is simply not kept ([`blobs::waits_for_room`]).
+pub use blobs::waits_for_room;
 
 pub use make::configure_graphics_pipeline_residency;
 

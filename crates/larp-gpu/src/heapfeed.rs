@@ -384,7 +384,50 @@ const SMALL_MAX: usize = 4096;
 /// Default maximum byte gap between two small fed-heap writes that may be
 /// bridged (from CPU title memory, only when outside `cards_own`) into a single
 /// sequential staging write and `CopyBufferRegion`.
-const COALESCE_GAP: u64 = 512;
+///
+/// Held to the fork this came from measured rather than to the smallest width that
+/// was ever needed: at 512 a title that announces its heap writes 1 KiB apart -
+/// which is how the engine's per-element updates arrive - pays one staging cut and
+/// one `CopyBufferRegion` per announcement, and the feed's cost is in those records,
+/// not in the bytes bridged over. `LARP_HEAP_GAP` sets it (`0` bridges nothing, for
+/// the A/B against the direct way); [`MAX_BRIDGED_GAP_BYTES`] still bounds what one
+/// flush bridges in total, and a gap wider than that budget is no gap at all.
+const COALESCE_GAP: u64 = 2048;
+
+/// The byte gap this feed bridges between small announcements, `LARP_HEAP_GAP`.
+fn coalesce_gap() -> u64 {
+    static GAP: OnceLock<u64> = OnceLock::new();
+    *GAP.get_or_init(|| {
+        let gap = parse_gap(std::env::var("LARP_HEAP_GAP").ok().as_deref());
+        if gap != COALESCE_GAP {
+            tracing::info!(gap, "fed heap: small announcements up to this many bytes apart are bridged (LARP_HEAP_GAP)");
+        }
+        gap
+    })
+}
+
+/// `LARP_HEAP_GAP` as read from `value`: unset or anything unreadable is
+/// [`COALESCE_GAP`], the off words bridge nothing, and a number is taken as far as
+/// one flush's total bridging budget allows.
+fn parse_gap(value: Option<&str>) -> u64 {
+    let Some(raw) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return COALESCE_GAP;
+    };
+    if raw.eq_ignore_ascii_case("off") || raw.eq_ignore_ascii_case("no") || raw == "0" {
+        return 0;
+    }
+    match raw.parse::<u64>() {
+        Ok(gap) => gap.min(MAX_BRIDGED_GAP_BYTES),
+        Err(_) => {
+            tracing::warn!(
+                gap = raw,
+                default = COALESCE_GAP,
+                "LARP_HEAP_GAP: not a byte count, off or 0; bridging the default gap"
+            );
+            COALESCE_GAP
+        }
+    }
+}
 /// Maximum cached-RAM scratch buffered before forcing a flush to upload staging.
 const SCRATCH_CAP: usize = 4 << 20;
 /// Maximum buffered small writes. `SCRATCH_CAP` bounds the snapshotted payload
@@ -396,8 +439,11 @@ const MAX_PENDING_WRITES: usize = 8192;
 /// Maximum length of a single coalesced upload span (caps both `block_buf` and
 /// per-block upload staging allocation even under sparse 1-byte writes).
 const MAX_SPAN_BYTES: u64 = 256 << 10;
-/// Maximum total gap bytes bridged across one flush batch.
-const MAX_BRIDGED_GAP_BYTES: u64 = 512 << 10;
+/// Maximum total gap bytes bridged across one flush batch: twenty times the
+/// default gap, so a batch of announcements one gap apart is bridged whole, and
+/// the amplification the caps exist for stays bounded no matter what
+/// `LARP_HEAP_GAP` is set to.
+const MAX_BRIDGED_GAP_BYTES: u64 = 1024 << 10;
 
 fn coalesce_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -738,7 +784,27 @@ pub(crate) fn check_on() -> bool {
 }
 
 fn feed() -> std::sync::MutexGuard<'static, Feed> {
-    FEED.lock().unwrap_or_else(|e| e.into_inner())
+    // Diagnostics builds ask first whether the lock is free, which is what makes
+    // "this one had to wait" a count rather than a guess about a duration; a
+    // plain build goes straight to the lock and pays nothing.
+    #[cfg(feature = "diagnostics")]
+    if let Ok(held) = FEED.try_lock() {
+        return held;
+    }
+    #[cfg(feature = "diagnostics")]
+    let asked = std::time::Instant::now();
+    let held = FEED.lock().unwrap_or_else(|e| e.into_inner());
+    // (What one lock costs is a number before it is a design: every thread that
+    // announces a range of the fed heap comes through here, so the waits and the
+    // time in them are the whole case for or against splitting the feed into
+    // shards.)
+    #[cfg(feature = "diagnostics")]
+    {
+        use crate::copystat::{C, add};
+        add(C::FeedLockWaits, 1);
+        add(C::FeedLockUs, asked.elapsed().as_micros() as u64);
+    }
+    held
 }
 
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
@@ -870,7 +936,7 @@ impl Feed {
         // Keep gap bridging disabled while `cards_own` is empty (before the first
         // frame-heap flip registers GPU-written heaps 4 & 5) or when LARP_HEAP_CHECK=1
         // is active, so CPU-side gap reads can never overwrite GPU-owned ranges.
-        let max_gap = if self.cards_own.is_empty() || check_active { 0 } else { COALESCE_GAP };
+        let max_gap = if self.cards_own.is_empty() || check_active { 0 } else { coalesce_gap() };
         let mut writes = std::mem::take(&mut self.pending_small);
         let mut blocks = std::mem::take(&mut self.coalesced_blocks);
         coalesce_spans_into(
@@ -994,7 +1060,6 @@ impl Feed {
             in_place_count(in_place::BYTES, (to - from) as u64);
             return Ok(());
         }
-        let len = (to - from) as u64;
         let byte_len = to - from;
         debug_assert!(byte_len > 0);
         if coalesce_on() && byte_len <= SMALL_MAX {
@@ -1026,7 +1091,7 @@ impl Feed {
         // write overlaps or lies within a bridgeable gap of buffered writes.
         let rel_from = (from - start) as u64;
         let rel_to = (to - start) as u64;
-        let pad = if self.cards_own.is_empty() { 0 } else { COALESCE_GAP };
+        let pad = if self.cards_own.is_empty() { 0 } else { coalesce_gap() };
         if !self.pending_small.is_empty()
             && pending_conflicts(
                 &self.pending_small,
@@ -2805,10 +2870,31 @@ mod coalesce_tests {
         assert_eq!(out, expected);
     }
 
+    /// The gap is the feed's record-count dial, so its words are pinned: the
+    /// default is what a run that never heard of it bridges, `0` is the A/B
+    /// against bridging nothing at all, and a number out past what one flush may
+    /// bridge in total is taken as far as it can meaningfully go.
+    #[test]
+    fn the_bridged_gap_takes_its_default_its_off_word_and_its_budget() {
+        assert_eq!(parse_gap(None), COALESCE_GAP, "unset");
+        assert_eq!(parse_gap(Some("")), COALESCE_GAP, "empty is as unset");
+        assert_eq!(parse_gap(Some(" off ")), 0, "off bridges nothing, spaces and all");
+        assert_eq!(parse_gap(Some("0")), 0);
+        assert_eq!(parse_gap(Some("no")), 0);
+        assert_eq!(parse_gap(Some("64")), 64, "a narrower gap is honoured");
+        assert_eq!(parse_gap(Some("4096")), 4096, "a wider one too");
+        assert_eq!(
+            parse_gap(Some("999999999")),
+            MAX_BRIDGED_GAP_BYTES,
+            "a gap no flush could ever bridge whole is taken as that whole budget"
+        );
+        assert_eq!(parse_gap(Some("wide")), COALESCE_GAP, "a word that is not one reads as the default");
+    }
+
     #[test]
     fn caps_coalesced_span_and_total_bridged_gap_budget() {
         let heap_start = 0x3000_0000usize;
-        // 2,000 sparse 1-byte writes separated by COALESCE_GAP (512 B):
+        // 2,000 sparse 1-byte writes one bridged gap apart:
         // without caps this would amplify 2 KiB of scratch into a ~1 MiB single span!
         let mut writes: Vec<SmallWrite> = (0..2000u32)
             .map(|i| SmallWrite { at: u64::from(i) * (COALESCE_GAP + 1), scratch_off: i, len: 1 })

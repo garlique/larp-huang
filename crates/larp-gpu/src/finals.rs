@@ -451,6 +451,19 @@ fn overlapping(map: &BTreeMap<usize, Arc<Final>>, from: usize, to: usize) -> Vec
     v
 }
 
+/// Whether some final range of this process shares a byte with `[from, to)`,
+/// asked exactly.
+///
+/// [`touches`] is the fast answer and says "maybe": its bounding box covers every
+/// class the process has registered, which is right for a refresh that must not
+/// miss one and wrong for a check that a range is *not* met - another thread's, or
+/// another test's, final range elsewhere in the address space moves the box over it.
+/// Anything asserting absence asks this instead.
+#[cfg(test)]
+pub(crate) fn meets(from: usize, to: usize) -> bool {
+    has_overlapping(&finals().map, from, to)
+}
+
 /// Whether the byte at `at` lies in a final range of `class`.
 #[inline]
 pub(crate) fn in_class(class: Class, at: usize) -> bool {

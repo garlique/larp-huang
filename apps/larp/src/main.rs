@@ -170,6 +170,8 @@ enum Command {
     /// Show the paths the environment gives (`LARP_GAME_DIR`,
     /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`) and check them.
     Config,
+    /// List the improvements taken from the other fork, their defaults, and what this environment sets.
+    Harvest,
     /// Bundle the latest logs and settings into a ZIP. Review it for personal information before sharing.
     ZipLogs,
     /// Report startup timings from the latest play.log without starting the game.
@@ -313,6 +315,10 @@ fn main() -> Result<()> {
                 card_budget,
                 &title_args,
             )
+        }
+        Command::Harvest => {
+            print!("{}", larp_gpu::harvest::listing());
+            Ok(())
         }
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),

@@ -101,29 +101,100 @@ const SUSPENSION: [&str; SUSPENSIONS] = [
     "acceleration structure builds",
 ];
 
-/// Passes ended by each call, and the calls of each made with no pass open.
-static ENDED: [AtomicU64; CAUSES] = [const { AtomicU64::new(0) }; CAUSES];
-static IDLE: [AtomicU64; CAUSES] = [const { AtomicU64::new(0) }; CAUSES];
-/// Passes suspended by each call.
-static SUSPENDED: [AtomicU64; SUSPENSIONS] = [const { AtomicU64::new(0) }; SUSPENSIONS];
-/// Draws, passes opened, passes begun again after a suspension, target
-/// sets naming the bound targets (no end), indirect executions of a
-/// signature the layer did not make, Barrier calls that are no-ops.
-static DRAWS: AtomicU64 = AtomicU64::new(0);
-static OPENED: AtomicU64 = AtomicU64::new(0);
-static RESUMED: AtomicU64 = AtomicU64::new(0);
-static SAME_TARGETS: AtomicU64 = AtomicU64::new(0);
-static UNKNOWN_SIGNATURES: AtomicU64 = AtomicU64::new(0);
-static NOOP_BARRIERS: AtomicU64 = AtomicU64::new(0);
-/// Ended passes by their draws: 1, 2 to 3, 4 to 15, 16 to 63, 64 and more.
-static BY_DRAWS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
-/// The `ResourceBarrier` calls of no site, by their first entry (its type,
-/// the states before and after of a transition, whether it names a
-/// buffer): the calls, and those that ended a pass.
-#[allow(clippy::type_complexity)]
-static TRANSITIONS: Mutex<Option<HashMap<(i32, i32, i32, bool), (u64, u64)>>> = Mutex::new(None);
-/// Direct compute dispatches by their group counts.
-static GROUPS: Mutex<Option<HashMap<(u32, u32, u32), u64>>> = Mutex::new(None);
+/// What one recording thread counts, on a cache line of its own.
+///
+/// Every one of these is added to on calls the title makes thousands of times a frame,
+/// from the sixteen threads that write command lists down at the same time. One shared
+/// number each - which is what these were - means the line carrying it is fetched away
+/// from whichever core last counted, so the cost of counting is paid on the recording
+/// path instead of in the report that reads it. The two maps are the same story with a
+/// lock on it: the dispatch and barrier maps were one `Mutex` for the whole process,
+/// taken with a hash insert on every compute dispatch and every barrier site the title
+/// records - which is what their sharded `Counters` exist to remove.
+#[repr(align(64))]
+struct Counters {
+    /// Passes ended by each call.
+    ended: [AtomicU64; CAUSES],
+    /// ... and the calls of each made with no pass open.
+    idle: [AtomicU64; CAUSES],
+    /// Passes suspended by each call.
+    suspended: [AtomicU64; SUSPENSIONS],
+    /// Ended passes by their draws: 1, 2 to 3, 4 to 15, 16 to 63, 64 and more.
+    by_draws: [AtomicU64; 5],
+    /// Draws, passes opened, passes begun again after a suspension, target
+    /// sets naming the bound targets (no end), indirect executions of a
+    /// signature the layer did not make, Barrier calls that are no-ops.
+    draws: AtomicU64,
+    opened: AtomicU64,
+    resumed: AtomicU64,
+    same_targets: AtomicU64,
+    unknown_signatures: AtomicU64,
+    noop_barriers: AtomicU64,
+    /// This thread's `ResourceBarrier` calls of no site, by their first entry
+    /// (its type, the states before and after of a transition, whether it
+    /// names a buffer): the calls, and those that ended a pass. `Option` for
+    /// the same reason as the map beside it: `HashMap::new` is not a `const
+    /// fn`, and the array of shards is a static.
+    transitions: Mutex<Option<HashMap<(i32, i32, i32, bool), (u64, u64)>>>,
+    /// This thread's direct compute dispatches, by their group counts.
+    groups: Mutex<Option<HashMap<(u32, u32, u32), u64>>>,
+}
+
+impl Counters {
+    /// One counter of every shard, emptied and added up: what a report reads.
+    fn sum(take: impl Fn(&Counters) -> &AtomicU64, frames: f64) -> f64 {
+        COUNTERS.iter().map(|c| take(c).swap(0, Relaxed)).sum::<u64>() as f64 / frames
+    }
+
+    /// One map, emptied out of every shard's and merged, the shards left new. Keys
+    /// repeat across shards (two threads making the same barrier site is the normal
+    /// case), so the merge adds the counts rather than overwriting them.
+    fn fold<K, V>(
+        take: impl Fn(&Counters) -> &Mutex<Option<HashMap<K, V>>>,
+        merge: impl Fn(&mut V, V),
+    ) -> HashMap<K, V>
+    where
+        K: Eq + std::hash::Hash + Copy,
+    {
+        let mut all: HashMap<K, V> = HashMap::new();
+        for c in COUNTERS.iter() {
+            let taken = take(c).lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+            for (k, v) in taken {
+                match all.entry(k) {
+                    std::collections::hash_map::Entry::Occupied(mut at) => merge(at.get_mut(), v),
+                    std::collections::hash_map::Entry::Vacant(at) => {
+                        at.insert(v);
+                    }
+                }
+            }
+        }
+        all
+    }
+}
+
+#[allow(clippy::declare_interior_mutable_const)]
+static COUNTERS: [Counters; crate::list::RECORDING_SHARDS] = [const {
+    Counters {
+        ended: [const { AtomicU64::new(0) }; CAUSES],
+        idle: [const { AtomicU64::new(0) }; CAUSES],
+        suspended: [const { AtomicU64::new(0) }; SUSPENSIONS],
+        by_draws: [const { AtomicU64::new(0) }; 5],
+        draws: AtomicU64::new(0),
+        opened: AtomicU64::new(0),
+        resumed: AtomicU64::new(0),
+        same_targets: AtomicU64::new(0),
+        unknown_signatures: AtomicU64::new(0),
+        noop_barriers: AtomicU64::new(0),
+        transitions: Mutex::new(None),
+        groups: Mutex::new(None),
+    }
+}; crate::list::RECORDING_SHARDS];
+
+/// The shard this thread counts into.
+#[inline]
+fn my() -> &'static Counters {
+    &COUNTERS[crate::list::recording_shard()]
+}
 
 /// A list's pass, as vkd3d-proton holds it.
 #[derive(Default, Clone, Copy)]
@@ -148,23 +219,33 @@ static PASSES: [Mutex<Vec<Pass>>; 16] = [const { Mutex::new(Vec::new()) }; 16];
 fn with<R>(list: *mut c_void, f: impl FnOnce(&mut Pass) -> R) -> R {
     let list = list as usize;
     let mut passes = PASSES[(list >> 6) % PASSES.len()].lock().unwrap_or_else(|e| e.into_inner());
-    let at = passes.iter().position(|p| p.list == list).unwrap_or_else(|| {
-        passes.push(Pass { list, ..Default::default() });
-        passes.len() - 1
-    });
-    f(&mut passes[at])
+    let at = match passes.iter().position(|p| p.list == list) {
+        Some(at) => at,
+        None => {
+            passes.push(Pass { list, ..Default::default() });
+            passes.len() - 1
+        }
+    };
+    // Freshest first. This runs on every draw, barrier, clear, copy and target set the
+    // title records, and the lists a thread works through at once are one or two - the
+    // vector was being walked from its far end on each of those calls. A hash map was
+    // the other option and was not taken: these vectors hold the handful of lists of
+    // one shard, and SipHashing a pointer to avoid comparing four of them is the wrong
+    // way round for a hot path.
+    passes.swap(0, at);
+    f(&mut passes[0])
 }
 
 fn draw(list: *mut c_void) {
-    DRAWS.fetch_add(1, Relaxed);
+    my().draws.fetch_add(1, Relaxed);
     with(list, |pass| {
         pass.said[0] += 1;
         if !pass.open {
             pass.open = true;
             pass.draws = 0;
-            OPENED.fetch_add(1, Relaxed);
+            my().opened.fetch_add(1, Relaxed);
         } else if pass.suspended {
-            RESUMED.fetch_add(1, Relaxed);
+            my().resumed.fetch_add(1, Relaxed);
         }
         pass.suspended = false;
         pass.draws += 1;
@@ -173,10 +254,10 @@ fn draw(list: *mut c_void) {
 
 fn end_of(pass: &mut Pass, cause: usize) {
     if !pass.open {
-        IDLE[cause].fetch_add(1, Relaxed);
+        my().idle[cause].fetch_add(1, Relaxed);
         return;
     }
-    ENDED[cause].fetch_add(1, Relaxed);
+    my().ended[cause].fetch_add(1, Relaxed);
     let bucket = match pass.draws {
         0..=1 => 0,
         2..=3 => 1,
@@ -184,7 +265,7 @@ fn end_of(pass: &mut Pass, cause: usize) {
         16..=63 => 3,
         _ => 4,
     };
-    BY_DRAWS[bucket].fetch_add(1, Relaxed);
+    my().by_draws[bucket].fetch_add(1, Relaxed);
     pass.open = false;
     pass.suspended = false;
 }
@@ -205,7 +286,7 @@ fn suspend(list: *mut c_void, kind: usize) {
         pass.said[2] += 1;
         if pass.open && !pass.suspended {
             pass.suspended = true;
-            SUSPENDED[kind].fetch_add(1, Relaxed);
+            my().suspended[kind].fetch_add(1, Relaxed);
         }
     });
 }
@@ -234,10 +315,45 @@ pub(crate) fn by(site: usize) {
 /// The command signatures the layer made, with their argument's kind.
 static SIGNATURES: RwLock<Vec<(usize, i32)>> = RwLock::new(Vec::new());
 
+/// Bumped whenever the layer makes a signature, so a cached answer cannot outlive the
+/// list it was read from: the object's address is the key, and a released signature's
+/// address can come back as a different one.
+static SIGNATURES_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// What this thread asked about last, with the list's generation, and what it
+    /// executes (-1: not one of ours). The title loops a handful of signatures, so the
+    /// shared list was being read-locked and walked - one `ExecuteIndirect` at a time -
+    /// to be told the answer it gave the call before.
+    static LAST_SIGNATURE: std::cell::Cell<(u64, usize, i32)> = const { std::cell::Cell::new((0, 0, -1)) };
+}
+
+/// The argument kind the layer made `signature` for, or `None` for a signature that is
+/// the title's own. A miss is remembered too: a signature the layer never made would
+/// otherwise pay the lock on every call, which is half the point.
+fn signature_kind(signature: usize) -> Option<D3D12_INDIRECT_ARGUMENT_TYPE> {
+    let generation = SIGNATURES_GENERATION.load(Relaxed);
+    let (last_generation, last, kind) = LAST_SIGNATURE.with(|c| c.get());
+    if last_generation == generation && last == signature {
+        return (kind >= 0).then(|| D3D12_INDIRECT_ARGUMENT_TYPE(kind));
+    }
+    let found = SIGNATURES
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(s, _)| *s == signature)
+        .map(|(_, kind)| *kind);
+    LAST_SIGNATURE.with(|c| c.set((generation, signature, found.unwrap_or(-1))));
+    found.map(D3D12_INDIRECT_ARGUMENT_TYPE)
+}
+
 /// `signature` executes arguments of kind `kind`
 /// (`D3D12_INDIRECT_ARGUMENT_TYPE`).
 pub(crate) fn signature(signature: &ID3D12CommandSignature, kind: u32) {
     SIGNATURES.write().unwrap_or_else(|e| e.into_inner()).push((signature.as_raw() as usize, kind as i32));
+    // (After the push, so no thread can cache a miss against a list that already
+    // holds the answer.)
+    SIGNATURES_GENERATION.fetch_add(1, Relaxed);
 }
 
 /// The host's method table as it was, and where it is.
@@ -289,25 +405,20 @@ counted!(draw_indexed(this, a: u32, b: u32, c: u32, d: i32, e: u32) -> (), l0().
 counted!(dispatch_mesh(this, a: u32, b: u32, c: u32) -> (), original().base__.DispatchMesh, { draw(this) });
 counted!(dispatch(this, a: u32, b: u32, c: u32) -> (), l0().Dispatch, {
     end(this, DISPATCH);
-    *GROUPS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().entry((a, b, c)).or_default() += 1;
+    let mut groups = my().groups.lock().unwrap_or_else(|e| e.into_inner());
+    *groups.get_or_insert_default().entry((a, b, c)).or_default() += 1;
 });
 counted!(dispatch_rays(this, desc: *const D3D12_DISPATCH_RAYS_DESC) -> (), l4().DispatchRays, { end(this, RAYS) });
 counted!(
     execute_indirect(this, signature: *mut c_void, count: u32, arguments: *mut c_void, at: u64, counts: *mut c_void, counts_at: u64) -> (),
     l0().ExecuteIndirect,
     {
-        let kind = SIGNATURES
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .find(|(s, _)| *s == signature as usize)
-            .map(|(_, kind)| D3D12_INDIRECT_ARGUMENT_TYPE(*kind));
-        match kind {
+        match signature_kind(signature as usize) {
             Some(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH) => end(this, DISPATCH_INDIRECT),
             Some(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS) => end(this, RAYS),
             Some(_) => draw(this),
             None => {
-                UNKNOWN_SIGNATURES.fetch_add(1, Relaxed);
+                my().unknown_signatures.fetch_add(1, Relaxed);
             }
         }
     }
@@ -355,7 +466,7 @@ counted!(
                     (first.Type.0, 0, 0, false)
                 }
             };
-            let mut by = TRANSITIONS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut by = my().transitions.lock().unwrap_or_else(|e| e.into_inner());
             let n = by.get_or_insert_default().entry(key).or_default();
             n.0 += 1;
             n.1 += u64::from(ended);
@@ -366,7 +477,7 @@ counted!(barrier(this, count: u32, groups: *const D3D12_BARRIER_GROUP) -> (), or
     let cause = BY.replace(0).checked_sub(1).unwrap_or(BARRIER_OTHER);
     // SAFETY: the call's groups, as the host reads them.
     if unsafe { no_op(count, groups) } {
-        NOOP_BARRIERS.fetch_add(1, Relaxed);
+        my().noop_barriers.fetch_add(1, Relaxed);
     } else {
         end(this, cause);
     }
@@ -391,7 +502,7 @@ counted!(
         }
         with(this, |pass| {
             if pass.targets == targets {
-                SAME_TARGETS.fetch_add(1, Relaxed);
+                my().same_targets.fetch_add(1, Relaxed);
             } else {
                 pass.targets = targets;
                 end_of(pass, TARGETS);
@@ -604,9 +715,14 @@ pub(crate) fn watch(list: &ID3D12GraphicsCommandList) {
 
 /// The render pass lines of the diagnostics report, per frame.
 pub(crate) fn report(frames: f64) {
-    let take = |c: &AtomicU64| c.swap(0, Relaxed) as f64 / frames;
-    let (draws, opened, resumed) = (take(&DRAWS), take(&OPENED), take(&RESUMED));
-    let by_draws: Vec<f64> = BY_DRAWS.iter().map(take).collect();
+    // Every number below is the sum of the thirty-two shards, each emptied as it is
+    // read: the recording threads never see this lock or this line, only their own.
+    let (draws, opened, resumed) = (
+        Counters::sum(|c: &Counters| &c.draws, frames),
+        Counters::sum(|c: &Counters| &c.opened, frames),
+        Counters::sum(|c: &Counters| &c.resumed, frames),
+    );
+    let by_draws: Vec<f64> = (0..5).map(|at| Counters::sum(move |c: &Counters| &c.by_draws[at], frames)).collect();
     tracing::debug!(
         "  render passes on the host (vkd3d-proton's rules, from every call on a host list): {draws:.0} draws in \
          {opened:.0} passes a frame, {:.1} draws a pass; passes of 1 draw {:.0}, of 2 to 3 {:.0}, of 4 to 15 {:.0}, \
@@ -619,13 +735,16 @@ pub(crate) fn report(frames: f64) {
         by_draws[2],
         by_draws[3],
         by_draws[4],
-        take(&SAME_TARGETS),
-        take(&NOOP_BARRIERS),
-        take(&UNKNOWN_SIGNATURES),
+        Counters::sum(|c: &Counters| &c.same_targets, frames),
+        Counters::sum(|c: &Counters| &c.noop_barriers, frames),
+        Counters::sum(|c: &Counters| &c.unknown_signatures, frames),
     );
     let mut ended = String::new();
     for cause in 0..CAUSES {
-        let (e, idle) = (take(&ENDED[cause]), take(&IDLE[cause]));
+        let (e, idle) = (
+            Counters::sum(move |c: &Counters| &c.ended[cause], frames),
+            Counters::sum(move |c: &Counters| &c.idle[cause], frames),
+        );
         if e + idle > 0.0 {
             ended += &format!("; {} {e:.0} of {:.0}", CAUSE[cause], e + idle);
         }
@@ -636,13 +755,16 @@ pub(crate) fn report(frames: f64) {
     );
     let mut suspended = String::new();
     for kind in 0..SUSPENSIONS {
-        let n = take(&SUSPENDED[kind]);
+        let n = Counters::sum(move |c: &Counters| &c.suspended[kind], frames);
         if n > 0.0 {
             suspended += &format!("; {} {n:.0}", SUSPENSION[kind]);
         }
     }
     tracing::debug!("  passes suspended a frame, by the call{suspended}");
-    let transitions = TRANSITIONS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+    let transitions = Counters::fold(|c| &c.transitions, |(calls, ended), (more, also_ended)| {
+        *calls += more;
+        *ended += also_ended;
+    });
     let mut transitions: Vec<_> = transitions.into_iter().collect();
     transitions.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
     let mut text = String::new();
@@ -660,7 +782,7 @@ pub(crate) fn report(frames: f64) {
             "  the ResourceBarrier calls of ours a frame, by their first entry (of them ending a pass), most first{text}"
         );
     }
-    let groups = GROUPS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+    let groups = Counters::fold(|c| &c.groups, |counted, more| *counted += more);
     let mut groups: Vec<_> = groups.into_iter().collect();
     groups.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
     let kinds = groups.len();

@@ -106,6 +106,10 @@ pub fn toggle() {
     // is not shown after.
     let _sampler = sampler::lock();
     let now = Size::of(TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1));
+    // (A press is a human action, not a hot path, and it is the only way to tell
+    // "the key never reached the layer" from "the panel shows and nothing paints" -
+    // which is the question a run with no performance panel asks.)
+    tracing::info!(size = ?now, "overlay (F9): the performance panel's size is this now");
     if now == Size::Off {
         super::hide_corner();
     }

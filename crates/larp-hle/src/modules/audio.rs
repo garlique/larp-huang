@@ -721,6 +721,11 @@ struct Voice {
     /// Persistent scratch buffers reused across decoded frames and flushes.
     scratch: Vec<i16>,
     frame_buf: Vec<u8>,
+    /// Where this voice stands in the packet of the stream it is playing, so
+    /// each frame it reads does not walk that packet again from its first frame
+    /// (see `xma::FrameCursor`). A voice reads its stream frame by frame, which
+    /// is the one case that memory is for.
+    frame_cursor: xma::FrameCursor,
     /// Samples per channel still to drop (start or loop subframe skips).
     skip: usize,
     ended: bool,
@@ -930,6 +935,7 @@ impl Xma {
             pcm: VecDeque::with_capacity(xma::FRAME_SAMPLES * channels),
             scratch: Vec::with_capacity(xma::FRAME_SAMPLES * channels),
             frame_buf: Vec::with_capacity(xma::PACKET_BYTES),
+            frame_cursor: xma::FrameCursor::default(),
             skip: words.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
             trace: Trace {
@@ -1176,7 +1182,8 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
     if at < 32 {
         at = 32 + xma::packet(data, 0).map_or(0, |p| p.first_frame_bit as usize);
     }
-    let Some(frame) = xma::read_frame_into(data, at, &mut voice.frame_buf) else {
+    let Some(frame) = xma::read_frame_walked(data, at, &mut voice.frame_buf, &mut voice.frame_cursor)
+    else {
         // This input is used up.
         context.set_field(0, 20 + current, 1, 0);
         return true;
@@ -1986,6 +1993,7 @@ mod tests {
             pcm: std::iter::repeat_n(0, blocks * SAMPLES_PER_BLOCK).collect(),
             scratch: Vec::new(),
             frame_buf: Vec::new(),
+            frame_cursor: xma::FrameCursor::default(),
             skip: 0,
             ended: true,
             trace: Trace {
@@ -2338,6 +2346,7 @@ mod tests {
             pcm: VecDeque::new(),
             scratch: Vec::new(),
             frame_buf: Vec::new(),
+            frame_cursor: xma::FrameCursor::default(),
             skip: 0,
             ended: false,
             trace: Trace {
@@ -2497,6 +2506,7 @@ mod tests {
             pcm: VecDeque::new(),
             scratch: Vec::new(),
             frame_buf: Vec::new(),
+            frame_cursor: xma::FrameCursor::default(),
             skip: 0,
             ended: false,
             trace: Trace {
@@ -2662,6 +2672,7 @@ mod tests {
             pcm,
             scratch: Vec::new(),
             frame_buf: Vec::new(),
+            frame_cursor: xma::FrameCursor::default(),
             skip: 0,
             ended: true,
             trace: Trace {
@@ -2727,6 +2738,7 @@ mod tests {
             pcm: VecDeque::from(vec![123i16; SAMPLES_PER_BLOCK]),
             scratch: Vec::new(),
             frame_buf: Vec::new(),
+            frame_cursor: xma::FrameCursor::default(),
             skip: 0,
             ended: true,
             trace: Trace {
