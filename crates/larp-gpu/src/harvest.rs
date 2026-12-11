@@ -23,6 +23,7 @@ pub(crate) const USES_MRU: &str = "LARP_USES_MRU";
 pub(crate) const TEX_BLOCK_MB: &str = "LARP_TEX_BLOCK_MB";
 pub(crate) const BLOB_QUEUE_GATE: &str = "LARP_BLOB_QUEUE_GATE";
 pub(crate) const PLACE_MOVE: &str = "LARP_PLACE_MOVE";
+pub(crate) const SEND_AS_PREPARED: &str = "LARP_SEND_AS_PREPARED";
 pub(crate) const LAZY_PIPELINES: &str = "LARP_LAZY_PIPELINES";
 pub(crate) const WAIT_PIPELINES: &str = "LARP_WAIT_PIPELINES";
 pub(crate) const DEFER_LISTS: &str = "LARP_DEFER_LISTS";
@@ -64,6 +65,11 @@ pub(crate) const FEATURES: &[Feature] = &[
         name: WAIT_PIPELINES,
         default: "off",
         what: "waits for every pipeline being made even on a build whose watchdog cannot be fed",
+    },
+    Feature {
+        name: SEND_AS_PREPARED,
+        default: "off (`report` plans and counts; sending groups early is not in this build)",
+        what: "a large immediate submission is planned as groups the card could run while the next is still being prepared, and the report line says whether this title's submissions have dependency-closed boundaries worth cutting",
     },
     Feature {
         name: PLACE_MOVE,

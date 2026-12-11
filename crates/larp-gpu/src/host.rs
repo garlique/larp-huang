@@ -626,6 +626,10 @@ impl Spans {
 }
 
 mod copy_stream;
+/// A large immediate submission, planned as groups the card could run while the
+/// next is still being prepared. Plans and counts; see its own text for what it
+/// does not do yet.
+pub(crate) mod sendprep;
 
 /// The copies `copies` in the order they were taken, as the copy
 /// queue's runs: indices into `copies`, in order. The same bytes are the
@@ -15687,6 +15691,7 @@ impl Meter {
         crate::passrec::line(frames);
         #[cfg(feature = "diagnostics")]
         crate::descriptor::host::drawstat::line(frames);
+        crate::host::sendprep::line(frames);
         #[cfg(feature = "diagnostics")]
         crate::descriptor::stage::line(frames);
         #[cfg(feature = "diagnostics")]
