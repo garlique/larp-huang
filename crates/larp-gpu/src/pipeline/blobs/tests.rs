@@ -594,7 +594,6 @@ fn the_blob_queue_caps_itself_to_the_machine() {
 #[test]
 fn producers_wait_for_room_and_go_on_when_the_writer_drains() {
     use std::thread;
-    use std::time::Instant;
     use std::sync::Arc;
     let gate = Arc::new(ByteGate::new());
     let cap = 100u64;
@@ -607,17 +606,25 @@ fn producers_wait_for_room_and_go_on_when_the_writer_drains() {
 
     let late = {
         let gate = Arc::clone(&gate);
-        thread::spawn(move || {
-            let began = Instant::now();
-            let got = gate.acquire(60, cap, Duration::from_secs(5));
-            (got, began.elapsed())
-        })
+        thread::spawn(move || gate.acquire(60, cap, Duration::from_secs(5)))
     };
-    thread::sleep(Duration::from_millis(20));
+    // Watch the gate until the producer is demonstrably inside its wait, rather
+    // than sleeping a fixed 20 ms and hoping the thread started first: with the
+    // rest of the suite running beside it, a thread can start after that sleep,
+    // be handed room at once, and the wall-time assert below used to read that
+    // as a wait of nothing and fail. Seeing the wait is the same statement, made
+    // without a clock.
+    let mut seen = 0;
+    while gate.waiting() == 0 && seen < 5_000 {
+        thread::sleep(Duration::from_millis(1));
+        seen += 1;
+    }
+    assert_eq!(gate.waiting(), 1, "the second producer is blocked for room");
+    // It cannot have been counted as room it was given: the bytes still add to
+    // one blob's worth while the second producer waits.
+    assert_eq!(gate.queued(), 60, "a waiting producer holds no bytes");
     gate.release(60);
-    let (got, waited) = late.join().unwrap();
-    assert!(got, "the waiting producer got room when the writer drained");
-    assert!(waited >= Duration::from_millis(10), "and it waited rather than spinning");
+    assert!(late.join().unwrap(), "the waiting producer got room when the writer drained");
     gate.release(60);
     assert_eq!(gate.queued(), 0, "both producers' bytes are back");
 }

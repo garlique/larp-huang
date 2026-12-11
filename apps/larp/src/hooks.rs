@@ -1407,13 +1407,18 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     result
 }
 
-/// In a build that is a profiler's client, or a diagnostics one: detours the
-/// title's call of a render phase in the image at `base`, if it is a build we
-/// have it for, so the zones of the card's time are grouped by the phase whose
-/// work they are, and - diagnostics - so the phases the title reached this run
-/// are counted and named ([`phase_census`]). Call before the title runs.
+/// In a build that is a profiler's client or when `LARP_CARD_TIMES=1` sums
+/// GPU time by render phase: detours the title's call of a render phase in
+/// the image at `base`, if it is a build we have it for, so the zones of
+/// the card's time are grouped by the phase whose work they are, and - in a
+/// diagnostics build - so the phases the title reached this run are counted
+/// and named ([`phase_census`]). Call before the title runs.
+///
+/// The diagnostics half is this fork's: the census needs the detour in a
+/// diagnostics build that profiles nothing and sets nothing, so the gate is
+/// upstream's (which already covers `larp_tracy::ON`) plus that feature.
 pub fn render_phases(blake3_hex: &str, base: usize) {
-    if !larp_tracy::ON && !cfg!(feature = "diagnostics") {
+    if !larp_hle::cardzones::on() && !cfg!(feature = "diagnostics") {
         return;
     }
     const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases";

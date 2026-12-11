@@ -874,11 +874,23 @@ fn room_patience() -> Duration {
 struct ByteGate {
     bytes: Mutex<u64>,
     room: std::sync::Condvar,
+    /// How many producers are inside [`Self::room`]'s wait right now, counted on the
+    /// waiting path only. Test-only: it exists so
+    /// `producers_wait_for_room_and_go_on_when_the_writer_drains` can see the
+    /// producer block instead of sleeping and hoping, and the release build does not
+    /// carry it.
+    #[cfg(test)]
+    waiting: std::sync::atomic::AtomicU32,
 }
 
 impl ByteGate {
     const fn new() -> ByteGate {
-        ByteGate { bytes: Mutex::new(0), room: std::sync::Condvar::new() }
+        ByteGate {
+            bytes: Mutex::new(0),
+            room: std::sync::Condvar::new(),
+            #[cfg(test)]
+            waiting: std::sync::atomic::AtomicU32::new(0),
+        }
     }
 
     /// Counts `len` bytes once they fit under `cap`, waiting up to `patience` for the
@@ -897,7 +909,12 @@ impl ByteGate {
             if left.is_zero() {
                 return false;
             }
-            bytes = self.room.wait_timeout(bytes, left).unwrap_or_else(|e| e.into_inner()).0;
+            #[cfg(test)]
+            self.waiting.fetch_add(1, Relaxed);
+            let waited = self.room.wait_timeout(bytes, left).unwrap_or_else(|e| e.into_inner()).0;
+            #[cfg(test)]
+            self.waiting.fetch_sub(1, Relaxed);
+            bytes = waited;
         }
     }
 
@@ -910,6 +927,12 @@ impl ByteGate {
 
     fn queued(&self) -> u64 {
         *self.bytes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Producers blocked for room at this moment (see [`Self::waiting`]).
+    #[cfg(test)]
+    fn waiting(&self) -> u32 {
+        self.waiting.load(Relaxed)
     }
 }
 
