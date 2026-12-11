@@ -1970,6 +1970,13 @@ static INPUT_GIVEN: OnceLock<Instant> = OnceLock::new();
 fn end_hold() {
     note_hold_ended();
     HOLD.store(false, Ordering::Relaxed);
+    // Wake every worker, not one per pipeline queued. The hold is what keeps the
+    // burst workers alive ([`leaves`]), so at this moment most of them are sitting
+    // in [`AVAILABLE`]'s wait and several are about to leave; a push wakes exactly
+    // one, and a worker that wakes only to find it is past the steady count leaves
+    // without waking the next (see the worker loop). Waking all of them here is the
+    // other fork's fix for the same stall.
+    AVAILABLE.notify_all();
     let _ = INPUT_GIVEN.set(Instant::now());
 }
 
@@ -2902,6 +2909,12 @@ fn workers() -> bool {
                         if leaves(i, steady, holding_input()) {
                             QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(i);
                             WORKERS.fetch_sub(1, Ordering::Relaxed);
+                            // Hand the wake on. Whatever woke this worker - a push,
+                            // or the hold ending - was one notification spent on a
+                            // thread that is now leaving, and the pipeline it was
+                            // for would otherwise wait for the next push while
+                            // another worker slept on the one that was spent here.
+                            AVAILABLE.notify_one();
                             return;
                         }
                         // Short of commit headroom for the machine's size: all but
