@@ -38,6 +38,8 @@ pub(crate) const PIPELINE_THROTTLE: &str = "LARP_PIPELINE_THROTTLE";
 pub(crate) const ARENA_KEEP: &str = "LARP_ARENA_KEEP";
 pub(crate) const HEAP_GAP: &str = "LARP_HEAP_GAP";
 pub(crate) const GPU_DETILE: &str = "LARP_GPU_DETILE";
+pub(crate) const THIN_PRIORITY: &str = "LARP_THIN_PRIORITY";
+pub(crate) const THIN_CORES: &str = "LARP_THIN_CORES";
 
 /// One harvested switch: its name, what it does when it is on, and whether the
 /// fork runs it on without being asked. A count or a word (`LARP_ARENA_KEEP`,
@@ -163,6 +165,16 @@ pub(crate) const FEATURES: &[Feature] = &[
         name: GPU_DETILE,
         default: "off",
         what: "a streamed block-compressed mip of 64 KiB or more, in a layout the address maths reaches, is detiled by one compute dispatch on the card instead of a pass over its bytes by the worker that read them",
+    },
+    Feature {
+        name: THIN_PRIORITY,
+        default: "below (as this fork has always run them)",
+        what: "which lane the threads that translate the written-down list calls stand in: below the title, with it, or above it unthrottled (what the other fork runs them at)",
+    },
+    Feature {
+        name: THIN_CORES,
+        default: "off",
+        what: "those same threads ask for the processors the layer's frame threads are placed on, instead of running wherever the process was started",
     },
 ];
 

@@ -42,6 +42,66 @@ fn workers() -> usize {
 /// The title's own count of recording threads in the runs this was measured on.
 const DEFAULT_WORKERS: usize = 6;
 
+/// Where a translate worker puts itself relative to the title
+/// (`LARP_THIN_PRIORITY`): below it (this fork's choice), in the same lane as
+/// it, or above it with the power throttle refused (the lane the other fork
+/// runs these threads in).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lane {
+    Below,
+    Normal,
+    Above,
+}
+
+/// `LARP_THIN_PRIORITY`, read once. Unset is [`Lane::Below`], which is what this
+/// fork has always done and why: the work these threads do is work that would
+/// otherwise have happened on a title thread, so taking a core from the title's
+/// frame is not a win. The named words are the other fork's, so a launcher
+/// carried over from there asks for the same lane it meant: `normal` and
+/// `above` mean what they mean there, and only the *absence* of the variable
+/// differs.
+fn lane() -> Lane {
+    static L: std::sync::OnceLock<Lane> = std::sync::OnceLock::new();
+    *L.get_or_init(|| {
+        let said = crate::harvest::word(crate::harvest::THIN_PRIORITY);
+        let lane = parse_lane(said.as_deref());
+        tracing::info!(
+            lane = match lane {
+                Lane::Below => "below the title",
+                Lane::Normal => "with the title",
+                Lane::Above => "above the title, unthrottled",
+            },
+            "list calls: where the translate workers stand"
+        );
+        lane
+    })
+}
+
+/// The words of `LARP_THIN_PRIORITY`. Anything else is the default, said.
+fn parse_lane(said: Option<&str>) -> Lane {
+    match said {
+        None | Some("below") | Some("0") | Some("off") | Some("false") | Some("no") => Lane::Below,
+        Some("normal") => Lane::Normal,
+        Some("above") | Some("1") | Some("on") | Some("true") | Some("yes") => Lane::Above,
+        Some(other) => {
+            tracing::warn!(
+                value = other,
+                "LARP_THIN_PRIORITY: not below, normal or above; the workers stay below the title"
+            );
+            Lane::Below
+        }
+    }
+}
+
+/// `LARP_THIN_CORES=1`: have each worker claim the processors the layer's frame
+/// threads are placed on (`LARP_CORES=fast`, `larp_hle`'s placement module)
+/// instead of leaving them on every processor the process was started with.
+/// Unset, they stay where they were: below the title and free to be moved.
+fn placed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::harvest::on(crate::harvest::THIN_CORES, false))
+}
+
 struct Token {
     /// The title's list object, for the run: it holds the host list and the state.
     list: *const List,
@@ -116,14 +176,28 @@ fn start_once() {
     STARTED.store(true, Release);
     tracing::info!(
         workers = THREADS.load(Relaxed),
+        cores = if placed() { "placed with the frame threads" } else { "the process's" },
         "list calls: workers started to translate the streams the title records"
     );
 }
 
 fn worker() {
     // Below the title's recording threads for the whole run: these threads exist to
-    // take work off them, not to compete with them for a core.
-    crate::pipeline::set_own_below_normal();
+    // take work off them, not to compete with them for a core. `LARP_THIN_PRIORITY`
+    // moves them, for the A/B of that choice against the other fork's lane.
+    match lane() {
+        Lane::Below => crate::pipeline::set_own_below_normal(),
+        Lane::Normal => crate::pipeline::set_own_normal(),
+        Lane::Above => {
+            crate::pipeline::keep_unthrottled();
+            crate::pipeline::set_own_above_normal();
+        }
+    }
+    // (Asks for the frame threads' processors before it runs anything of its own,
+    // which is the rule `larp_hle`'s placement module states for a new thread.)
+    if placed() {
+        crate::host::frame_thread();
+    }
     let q = queue();
     loop {
         let token = {
@@ -171,4 +245,29 @@ pub(crate) fn worked_since_line() -> (u64, u64, u64, usize) {
 /// that finds it down runs the calls itself.
 pub(crate) fn up() -> bool {
     STARTED.load(Acquire)
+}
+
+#[cfg(test)]
+mod lane_tests {
+    use super::{Lane, parse_lane};
+
+    /// Unset and the off words leave the workers below the title, which is what
+    /// this fork has always run. The two named lanes are the other fork's words
+    /// and mean there what they mean here, so a launcher carried over from that
+    /// build asks for the lane it meant; only the *absence* of the variable
+    /// differs between the two, and it differs on purpose.
+    #[test]
+    fn the_lane_reads_the_other_forks_words_and_its_own_default() {
+        for below in [None, Some("below"), Some("0"), Some("off"), Some("false"), Some("no")] {
+            assert_eq!(parse_lane(below), Lane::Below, "{below:?}");
+        }
+        assert_eq!(parse_lane(Some("normal")), Lane::Normal);
+        for above in [Some("above"), Some("1"), Some("on"), Some("true"), Some("yes")] {
+            assert_eq!(parse_lane(above), Lane::Above, "{above:?}");
+        }
+        // A word that is none of theirs is the default, not a guess.
+        for nonsense in [Some("boost"), Some("realtime"), Some("-1") ] {
+            assert_eq!(parse_lane(nonsense), Lane::Below, "{nonsense:?} is not a lane");
+        }
+    }
 }

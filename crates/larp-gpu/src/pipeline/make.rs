@@ -3180,7 +3180,7 @@ fn worker_id(i: usize) -> u32 {
 /// Claims the throttle for this thread and refuses it; the priority of the same
 /// thread is [`set_own_thread_priority`], which is a different dial (whose lane,
 /// not whether it is slowed at all) and is why both are set here.
-fn keep_unthrottled() {
+pub(crate) fn keep_unthrottled() {
     use windows_sys::Win32::System::Threading::{
         GetCurrentThread, SetThreadInformation, THREAD_POWER_THROTTLING_CURRENT_VERSION,
         THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE,
@@ -3214,12 +3214,36 @@ fn keep_unthrottled() {
 /// Sets the calling worker's own priority: normal, or below normal.
 /// Whether it was set.
 fn set_own_thread_priority(normal: bool) -> bool {
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
-    };
-    let priority = if normal { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL };
+    use windows_sys::Win32::System::Threading::{THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL};
+    set_own_lane(if normal { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL })
+}
+
+/// The one call that moves the calling thread's lane, so that the workers of
+/// this layer choose a lane from one place: whether the thread is slowed at all
+/// is the other dial, and it is [`keep_unthrottled`].
+fn set_own_lane(priority: i32) -> bool {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
     // SAFETY: a plain call on our own thread's pseudo handle.
     unsafe { SetThreadPriority(GetCurrentThread(), priority) != 0 }
+}
+
+/// Puts the calling thread in the title's own lane: neither raised nor held
+/// back. The middle word of `LARP_THIN_PRIORITY`.
+pub(crate) fn set_own_normal() {
+    use windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL;
+    if !set_own_lane(THREAD_PRIORITY_NORMAL) {
+        tracing::debug!("workers: the host would not set this thread to normal");
+    }
+}
+
+/// Puts the calling thread above normal: the lane the other fork runs its
+/// translate workers in, offered here for the A/B against [`set_own_below_normal`]
+/// and asked for by `LARP_THIN_PRIORITY=above` (`crate::list::thin_pool`).
+pub(crate) fn set_own_above_normal() {
+    use windows_sys::Win32::System::Threading::THREAD_PRIORITY_ABOVE_NORMAL;
+    if !set_own_lane(THREAD_PRIORITY_ABOVE_NORMAL) {
+        tracing::debug!("workers: the host would not raise this thread above normal");
+    }
 }
 
 /// Puts the calling thread below the title's own: what the pipeline workers do

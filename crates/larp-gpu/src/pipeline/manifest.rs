@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging, stall and crash diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 28] = [
+const RUNTIME_ONLY: [&str; 30] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -98,6 +98,12 @@ const RUNTIME_ONLY: [&str; 28] = [
     // helper, compiled here, not a title pipeline. Leaving it out of this
     // list would have every A/B of the switch throw the warm manifest.
     "LARP_GPU_DETILE",
+    // Which lane the threads that translate the written-down list calls stand
+    // in, and which processors they ask for (`crate::list::thin_pool`): who
+    // runs the work and where, never what a pipeline is described as. A knob
+    // being measured has to be here, or the measurement measures compiles.
+    "LARP_THIN_PRIORITY",
+    "LARP_THIN_CORES",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
