@@ -296,9 +296,22 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
     host.send_late(queue, |submitted| execute_locked(host, submitted, lists, queue));
 }
 
+/// Whether this run asks for grouped sending at all: on (#3326's tuned path),
+/// `LARP_SEND_AS_PREPARED=0` (or `off`, `false`, `no`) sends each batch as one
+/// group, as before the merge. The kill switch exists for one question with an
+/// answer owed: on this machine the title's 20,000-entry streamed-geometry table
+/// fills to 12-17k at rest since the Dec 12 merge, minutes into the world before
+/// a claim on the empty table kills the title's own workers, and this path -
+/// deferred list calls that hold references to title objects, new in the merge -
+/// is the one new thing in the diff that holds title work longer.
+fn grouping_asked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::asked("LARP_SEND_AS_PREPARED").unwrap_or(true))
+}
+
 fn execute_locked(host: &super::Host, submitted: &mut [u64; 2], lists: &[This], queue: usize) -> usize {
     let n = lists.len();
-    if n < 2 || (1..n).any(|i| !lists[i].is_null() && lists[..i].contains(&lists[i])) {
+    if n < 2 || !grouping_asked() || (1..n).any(|i| !lists[i].is_null() && lists[..i].contains(&lists[i])) {
         let (taken, order) = crate::list::detach(lists);
         return host.execute_late_locked(submitted, taken, order, queue, [0; 2]);
     }
