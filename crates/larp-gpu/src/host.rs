@@ -7808,11 +7808,16 @@ pub(crate) fn late_met(wait: &crate::list::ValueWait) -> Option<[u64; 2]> {
 
 /// Settles the flights in the air, if any ([`Host::settle`]), for reason
 /// `why` (one of the `WHY_` places). Not from inside a submission.
+///
+/// Reads the host only if some other caller has published it ([`host_if_initialized`]),
+/// never [`host`]: until the device exists nothing can have been submitted, so there
+/// is nothing to settle, and a CPU-side fence wait would otherwise start (or block on)
+/// device creation on the thread that was only trying to wait.
 pub(crate) fn settle_now(why: usize) {
     if !late() {
         return;
     }
-    let Some(host) = host() else {
+    let Some(host) = host_if_initialized() else {
         return;
     };
     let locking = crate::submitzones::within(crate::submitzones::Kind::Lock);
@@ -21527,6 +21532,63 @@ mod initialized_host_tests {
         assert!(cell.get().is_none());
         cell.set(Some(7)).expect("set test host");
         assert_eq!(initialized(&cell), Some(&7));
+    }
+}
+
+#[cfg(test)]
+mod settle_host_tests {
+    /// Set in the process [`child`] starts, and in no other: the marker that
+    /// this process is the one asked to settle.
+    const THIS_ONE_SETTLES: &str = "LARP_SETTLE_TEST_CHILD";
+
+    /// The test's own name, for the `--exact` that gives the child a process
+    /// running nothing else.
+    const CASE: &str = "host::settle_host_tests::a_cpu_side_wait_never_creates_the_device";
+
+    /// Starts this test binary again for this one test, in a process that
+    /// settles ([`THIS_ONE_SETTLES`]) and checks what it left behind. `HOST`
+    /// is the process's, so the claim is only assertable where no other test
+    /// has had the chance to submit something first.
+    fn child() -> Result<(), String> {
+        let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+            .args(["--exact", CASE, "--test-threads=1"])
+            .env(THIS_ONE_SETTLES, "1")
+            .output()
+            .expect("the test binary started again");
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // One test run: a name that matches none passes with 0.
+        if out.status.success() && said.contains("1 passed;") {
+            Ok(())
+        } else {
+            Err(said)
+        }
+    }
+
+    /// [`settle_now`] reaches a host device only through a caller that created
+    /// one. A title fence wait made before any submission has nothing in the
+    /// air, and must not answer that by building the device (or by waiting on
+    /// another thread building it) on the thread that only wanted to wait.
+    ///
+    /// Asked of the cell rather than of a device, so this holds on a machine
+    /// with no working one: [`host`] fills the cell even when `create` fails,
+    /// and it is the settling path touching it that is the bug.
+    #[test]
+    fn a_cpu_side_wait_never_creates_the_device() {
+        if std::env::var(THIS_ONE_SETTLES).is_ok() {
+            super::settle_now(super::WHY_FENCE);
+            super::settle_for_fence();
+            super::settle_for_suspend();
+            assert!(
+                super::host_cell().get().is_none(),
+                "settling the flights of a run with no submission created a host device"
+            );
+            return;
+        }
+        child().unwrap_or_else(|said| panic!("the settling process did not stay device-free:\n{said}"));
     }
 }
 
