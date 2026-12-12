@@ -326,11 +326,28 @@ fn geometry_whole_fits(dedicated_vram: u64) -> bool {
     dedicated_vram >= GEOMETRY_WHOLE_VRAM
 }
 
+/// Whether this run asks for the whole commit at all (`LARP_GEOMETRY_WHOLE=1`;
+/// off). #5499 made the VRAM gate the only test, and on this title that is a
+/// crash: its streamed-geometry page table holds 20,000 entries, and watching
+/// that table on a 32 GiB card showed the steady footprint of the whole commit
+/// at 12,000 to 16,700 entries - versus about 4,000 tile-mapped - so a normal
+/// burst drives a claim on an empty table and the title initialises a null
+/// node (`+0x4F3FC13`, thirteen threads at once, minutes into the world).
+/// Default off returns the `>= 14 GiB` cards to the tile-mapped path the title
+/// is sized for; the variable stays for the A/B that #5499's hitch numbers
+/// want, and for the day the table is no longer the binding limit.
+fn geometry_whole_asked() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| larp_core::switch::on("LARP_GEOMETRY_WHOLE"))
+}
+
 impl Sparse {
     /// A reserved buffer of `size` bytes (on `chunk`, whole tiles) starting in `state`, with
     /// unordered access, nothing mapped. `None` below the tiled resources tier its class needs
-    /// ([`Class::tier`]), for streamed geometry on GPUs with at least 14 GiB dedicated VRAM, or
-    /// where it cannot be made (said once): the caller makes the buffer whole.
+    /// ([`Class::tier`]), for streamed geometry on GPUs with at least 14 GiB dedicated VRAM
+    /// when the run asks for it ([`geometry_whole_asked`], off by default after the title's
+    /// 20,000-entry table crashed on a 32 GiB card), or where it cannot be made (said once):
+    /// the caller makes the buffer whole.
     pub(crate) fn new(size: u64, chunk: u64, state: D3D12_RESOURCE_STATES, class: Class) -> Option<Arc<Sparse>> {
         let host = crate::host::host()?;
         // Streamed geometry on a card with >= 14 GiB dedicated VRAM: commit
@@ -338,7 +355,7 @@ impl Sparse {
         // the graphics queue stalls the copy queue (`Host::copies_behind_tiles`),
         // causing streaming hitches; `pieces` commits a DEFAULT VRAM buffer
         // whole when `None` is returned (zero system RAM commit).
-        if class == Class::Geometry {
+        if class == Class::Geometry && geometry_whole_asked() {
             let vram = host.adapter_memory();
             if geometry_whole_fits(vram) {
                 static SAID: std::sync::Once = std::sync::Once::new();
