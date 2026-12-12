@@ -106,6 +106,13 @@ static NOT_USED: OnceLock<String> = OnceLock::new();
 /// and counts the 16-pixel tiles they hold rounding up.
 const GRID: i32 = 16;
 
+/// The most tiles of [`GRID`] pixels a side of the render size has. The
+/// title's tiled lighting lists a tile as `y << 8 | x`, with nothing of `x`
+/// masked (`shaders/replace/b8f3f7979d6bbc50.compute.hlsl`, its stores at
+/// 0x1060): tile 256 of a row is listed as tile 0 of another, so past pixel
+/// 4096 no tile is lit.
+const MAX_TILES: i32 = 256;
+
 /// Whether `upscaler` can answer in this run.
 fn ready(upscaler: u32) -> bool {
     match upscaler {
@@ -299,18 +306,43 @@ pub fn answers() -> bool {
 }
 
 /// The render size on the path DLSS or FSR answers for an output of `width` x
-/// `height`: each side the scale taken of the output's, to the nearest
-/// line of the title's grid ([`GRID`]) that is not past the output's.
+/// `height`: the scale taken of it ([`scaled_size`]).
 pub fn render_size(width: i32, height: i32) -> (i32, i32) {
-    let scale = f64::from(f32::from_bits(taken() as u32));
-    (render_side(width, scale), render_side(height, scale))
+    let asked = f64::from(f32::from_bits(taken() as u32));
+    let scale = lit_scale(width, height, asked);
+    let size = scaled_size(width, height, scale);
+    if scale < asked {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!(
+                asked,
+                scale,
+                output = format_args!("{width}x{height}"),
+                render = format_args!("{}x{}", size.0, size.1),
+                "upscaler: the render size is held to 4096 pixels a side, the most the title's tiled lighting reaches \
+                 (said once)"
+            );
+        }
+    }
+    size
 }
 
-/// One side of [`render_size`]: `scale` of `output`, to the nearest line
-/// of the grid not past it (DLAA, 1.0, at 1080 lines: 1072).
-fn render_side(output: i32, scale: f64) -> i32 {
-    let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
-    lines.min(output / GRID).max(1) * GRID
+/// `scale`, or the largest one that keeps both sides of the render size
+/// within [`MAX_TILES`]: one scale for the two, so the picture keeps its
+/// shape.
+fn lit_scale(width: i32, height: i32, scale: f64) -> f64 {
+    let longest = f64::from(width.max(height).max(1));
+    scale.min(f64::from(MAX_TILES * GRID) / longest)
+}
+
+/// Each side `scale` of the output's, to the nearest line of the title's
+/// grid ([`GRID`]) that is not past the output's.
+fn scaled_size(width: i32, height: i32, scale: f64) -> (i32, i32) {
+    let side = |output: i32| {
+        let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
+        lines.min(output / GRID).max(1) * GRID
+    };
+    (side(width), side(height))
 }
 
 // FidelityFX API constants (`ffx_api.h`, `ffx_upscale.h`).
@@ -854,7 +886,7 @@ pub fn prepare() -> Result<String, String> {
     }
     let preset = preset();
     let dlaa_preset = if std::env::var_os("LARP_DLSS_PRESET").is_some() { preset } else { PRESET_K };
-    let negate_jitter = std::env::var("LARP_DLSS_JITTER").as_deref() == Ok("negate");
+    let negate_jitter = parse_negate_jitter(std::env::var("LARP_DLSS_JITTER").ok().as_deref());
     let rr_why = if rr_old_driver.is_some_and(|v| v != 0) {
         Some("DLSS Ray Reconstruction needs a newer driver".to_owned())
     } else if rr_available != Some(1) {
@@ -927,6 +959,12 @@ fn fg_capability(
         ));
     }
     Ok(most.unwrap_or(1).max(1))
+}
+
+/// `LARP_DLSS_JITTER=negate`, trimmed: the console's jitter the other way.
+fn parse_negate_jitter(value: Option<&str>) -> bool {
+    let value = value.map(std::ffi::OsStr::new);
+    larp_core::switch::word_in("LARP_DLSS_JITTER", value, &["negate"]).is_some()
 }
 
 /// The title's mode pick went through the detour: `picked` is what the
@@ -1837,6 +1875,64 @@ mod tests {
     use super::*;
 
     #[test]
+    fn negate_jitter_flag_trims_environment_whitespace() {
+        assert!(parse_negate_jitter(Some("negate")));
+        assert!(parse_negate_jitter(Some(" negate \r\n")));
+        assert!(!parse_negate_jitter(None));
+        assert!(!parse_negate_jitter(Some("")));
+        assert!(!parse_negate_jitter(Some("on")));
+        assert!(!parse_negate_jitter(Some("negated")));
+    }
+
+    #[test]
+    fn negate_jitter_word_ignores_case() {
+        assert!(parse_negate_jitter(Some("NEGATE")));
+        assert!(parse_negate_jitter(Some(" Negate\r")));
+    }
+
+    /// The render size for an output and a scale asked for.
+    fn rendered(width: i32, height: i32, scale: f64) -> (i32, i32) {
+        scaled_size(width, height, lit_scale(width, height, scale))
+    }
+
+    #[test]
+    fn a_render_size_stays_within_the_tiles_the_lighting_lists() {
+        // #6093: native at 5120x1440 was dark right of x = 4096.
+        assert_eq!(rendered(5120, 1440, 1.0), (4096, 1152));
+        assert_eq!(rendered(5120, 2880, 1.0), (4096, 2304));
+        assert_eq!(rendered(7680, 2160, 2.0 / 3.0), (4096, 1152));
+        for (width, height) in [(5120, 1440), (5120, 2160), (5120, 2880), (7680, 2160), (7680, 4320), (2160, 5120)] {
+            for scale in [1.0, 0.95, 0.81, 0.8, 0.77, 0.58, 1.0 / 3.0] {
+                let (w, h) = rendered(width, height, scale);
+                let tile = [(w - 1) / GRID, (h - 1) / GRID];
+                assert!(tile.iter().all(|&t| t < MAX_TILES), "{width}x{height} at {scale}: {w}x{h}");
+                // What the title lists for the last tile reads back as it.
+                let listed = tile[1] << 8 | tile[0];
+                assert_eq!([listed & 0xff, listed >> 8], tile);
+            }
+        }
+    }
+
+    #[test]
+    fn a_render_size_the_lighting_reaches_is_the_one_asked_for() {
+        // The sizes #6093's log has for the modes under native.
+        assert_eq!(rendered(5120, 1440, f64::from(0.77f32)), (3936, 1104));
+        assert_eq!(rendered(5120, 1440, f64::from(2.0f32 / 3.0)), (3408, 960));
+        assert_eq!(rendered(5120, 1440, f64::from(0.58f32)), (2976, 832));
+        assert_eq!(rendered(5120, 1440, 0.5), (2560, 720));
+        for (width, height) in [(1920, 1080), (2560, 1440), (3440, 1440), (3840, 2160)] {
+            for scale in [1.0, 0.77, 0.5] {
+                assert_eq!(lit_scale(width, height, scale), scale);
+            }
+        }
+        assert_eq!(rendered(3840, 2160, 1.0), (3840, 2160));
+    }
+
+
+
+
+
+    #[test]
     fn rr_presets_follow_the_header() {
         assert_eq!(rr_preset("default"), Some(0));
         assert_eq!(rr_preset(""), Some(0));
@@ -1889,13 +1985,13 @@ mod tests {
         // 100%: the output itself where it is on the grid of 16, else the
         // grid line below it; NGX is told DLAA for both.
         for (output, render) in [(2560, 2560), (1440, 1440), (1920, 1920), (1080, 1072), (2160, 2160)] {
-            assert_eq!(render_side(output, 1.0), render);
+            assert_eq!(scaled_size(output, output, 1.0).0, render);
             assert_eq!(perf_quality(render as f32 / output as f32), 5, "{output}");
         }
         // The other modes keep theirs.
-        assert_eq!(perf_quality(render_side(1440, 2.0 / 3.0) as f32 / 1440.0), 2);
-        assert_eq!(perf_quality(render_side(1440, 0.5) as f32 / 1440.0), 0);
-        assert_eq!(perf_quality(render_side(1440, 1.0 / 3.0) as f32 / 1440.0), 3);
+        assert_eq!(perf_quality(scaled_size(1440, 1440, 2.0 / 3.0).0 as f32 / 1440.0), 2);
+        assert_eq!(perf_quality(scaled_size(1440, 1440, 0.5).0 as f32 / 1440.0), 0);
+        assert_eq!(perf_quality(scaled_size(1440, 1440, 1.0 / 3.0).0 as f32 / 1440.0), 3);
     }
 
     #[test]

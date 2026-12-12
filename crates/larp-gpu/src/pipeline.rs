@@ -1130,6 +1130,9 @@ static FUNCTIONS: Table<24> = {
 mod blobs;
 mod cullchain;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
+pub(crate) use make::{SinceReport, since_report};
+#[cfg(test)]
+pub(crate) use make::testing as make_testing;
 mod catalog;
 mod created;
 pub(crate) mod host;
@@ -1167,6 +1170,7 @@ pub use blobs::waits_for_room;
 
 pub use make::configure_graphics_pipeline_residency;
 pub use make::configure_preload_threads;
+pub use make::{on_preload_exit, preload_done};
 
 /// Keeps compiled host pipelines, and the list of the pipelines the title
 /// creates, in `dir` (a folder of the cache) across runs.
