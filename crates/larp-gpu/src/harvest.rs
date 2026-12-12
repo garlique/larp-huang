@@ -195,12 +195,33 @@ pub fn listing() -> String {
         let said = std::env::var(f.name).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
         let state = match said.as_deref() {
             Some(said) => format!("{said} (its own variable)"),
-            None if master && !default_on(f.default) => "on (by the master)".to_string(),
+            // (Already on by its own default: the master adds nothing to say.)
+            None if !master || default_on(f.default) => format!("{} (default)", f.default),
+            None if raised_by_master(f) => "on (by the master)".to_string(),
+            None if !switch_shaped(f.default) => format!("{} (default: a value the master cannot set)", f.default),
+            // (Told to leave it off: the row's own default text says so, which is
+            // how `LARP_THROTTLE_NV_COMPILER` already reads.)
             None => format!("{} (default)", f.default),
         };
         let _ = writeln!(out, "  {:<26} {:<24} {}", f.name, state, f.what);
     }
     out
+}
+
+/// Whether the master's "everything the branch harvested" can raise `f` out of
+/// its off. Two kinds of row it cannot: a count or a word (`LARP_ARENA_KEEP`,
+/// `LARP_THIN_PRIORITY`), whose answer is a value the shorthand has no way to
+/// choose, and a row in [`MASTER_EXEMPT`], off because it was measured to hurt.
+/// Saying otherwise in the report is how someone reads a measured off as a
+/// tested on, in the one listing that is supposed to be trustworthy.
+fn raised_by_master(f: &Feature) -> bool {
+    master_raises(f.name) && switch_shaped(f.default)
+}
+
+/// Whether a listed default is phrased as a switch (`on ...` / `off ...`) rather
+/// than as the number or word the feature actually takes.
+fn switch_shaped(default: &str) -> bool {
+    default_on(default) || default.starts_with("off")
 }
 
 /// Whether a listed default means the feature runs without being asked, read from
@@ -373,9 +394,38 @@ static ON_BY_MASTER: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> = std::s
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFER_LISTS, THROTTLE_NV_COMPILER, default_on, decide, decide_level, master_raises, off_word, on_word, FEATURES,
-        MASTER,
+        ARENA_KEEP, DEFER_LISTS, Feature, THIN_PRIORITY, THROTTLE_NV_COMPILER, default_on, decide, decide_level,
+        master_raises, off_word, on_word, raised_by_master, switch_shaped, FEATURES, MASTER,
     };
+
+    /// A row of the report, for the rules the report follows.
+    const fn row(name: &'static str, default: &'static str) -> Feature {
+        Feature { name, default, what: "" }
+    }
+
+    /// The report may only say "on (by the master)" of a switch the master can
+    /// actually raise: not of a measured off, and not of a knob whose answer is
+    /// a number or one of several words, which no shorthand can choose.
+    #[test]
+    fn the_report_promises_only_what_the_master_can_set() {
+        assert!(raised_by_master(&row(DEFER_LISTS, "off")), "a switch off for caution is the shorthand's to raise");
+        assert!(
+            !raised_by_master(&row(THROTTLE_NV_COMPILER, "off, and the master leaves it off")),
+            "a measured off is not"
+        );
+        assert!(!raised_by_master(&row(ARENA_KEEP, "256 MiB")), "a count is not something to turn on");
+        assert!(
+            !raised_by_master(&row(THIN_PRIORITY, "below (as this fork has always run them)")),
+            "neither is one of several words"
+        );
+        // Every row of the report follows one of those two rules, so the line a
+        // run reads cannot name a feature the run does not have.
+        for f in FEATURES {
+            if !switch_shaped(f.default) {
+                assert!(!raised_by_master(f), "{}: a value the master cannot set", f.name);
+            }
+        }
+    }
 
     /// `LARP_VODKA` is shorthand for "everything this branch harvested", and that is
     /// the wrong reading for a feature that is off *because it was measured to hurt*:
