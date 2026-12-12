@@ -89,8 +89,8 @@ mod tests {
             if !ok {
                 continue;
             }
-            // SAFETY: the API filled the struct at the front of the buffer.
-            let msg = unsafe { &*(buf.as_ptr() as *const D3D12_MESSAGE) };
+            // The API filled the struct at the front of the buffer.
+            let msg = &*(buf.as_ptr() as *const D3D12_MESSAGE);
             if (msg.Severity.0 as u32) > 1 {
                 continue; // CORRUPTION(0) and ERROR(1) only
             }

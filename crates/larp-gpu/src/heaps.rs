@@ -271,6 +271,9 @@ static POOLS: Mutex<[Pool; 4]> = Mutex::new(
     [const { Pool { heaps: Vec::new(), creation: HeapCreation::Ready(0) } }; 4],
 );
 
+#[cfg(test)]
+pub(crate) static CARD_POOL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
 /// private data), heaps released.
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -595,15 +598,6 @@ pub(crate) fn counts() -> [u64; 5] {
     ]
 }
 
-/// The card heaps are one set of pools for the process ([`POOLS`]), so a test that
-/// takes real pieces from them and then looks at *which* piece comes back cannot
-/// run beside another one that does the same: the piece the first test drops is
-/// the piece the second takes, and the address it asserts is gone. Held by every
-/// test that does this - this file's placed-copy test and `shadow`'s
-/// `an_uploaded_copy_is_placed_and_committed_only_past_the_largest_piece`, which
-/// is the one whose arrival made the two collide.
-#[cfg(test)]
-pub(crate) static DEVICE_POOLS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod tests {
@@ -744,8 +738,9 @@ mod tests {
     /// without a D3D12 device.
     #[test]
     fn uploaded_copies_are_card_heap_pieces_up_to_the_largest() {
-        // The pools this takes pieces from are process-wide: see [`DEVICE_POOLS`].
-        let _pools = DEVICE_POOLS.lock().unwrap_or_else(|e| e.into_inner());
+        let _card_pool = super::CARD_POOL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
         use windows::Win32::Graphics::Direct3D12::{
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, D3D12CreateDevice,

@@ -424,6 +424,13 @@ impl Timing {
         self
     }
 
+    /// A prepare that gave up before it knew a pipeline: counted as a failure, with
+    /// nothing to attribute to a program.
+    #[inline]
+    pub(crate) fn drop_census(self, part: Part) {
+        self.finish(part, false, 0, "");
+    }
+
     /// Closes the part that was running, and counts the prepare: whether it ended
     /// with a draw bound, and which pipeline that draw had. `pipeline` is 0 where
     /// the prepare never got as far as one.
