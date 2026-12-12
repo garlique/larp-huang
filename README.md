@@ -27,7 +27,7 @@ NVIDIA and Windows only. AMD and Linux players belong upstream or elsewhere. I'd
 1. Download from the release, along with its published SHA-256.
 2. Check the archive before running anything:
 
-   ```powershell
+  ```powershell
    Get-FileHash -Algorithm SHA256 .\larp-v0.52.2-windows-FULL-cpu-v3.zip
    ```
 
@@ -53,9 +53,7 @@ A larger driver shader heap reduces load times and avoids inevitable crashes (DO
 
 `options.ini` holds the common settings: `frame_rate` (`30`, `40` or `60`), `stream_budget` in megabytes, and `owned_addons`. Additional variables go in `user.env` in the same folder, one `NAME=value` per line, or after the cleanup block in `bin\launch.ps1`.
 
-The launcher sets `LARP_VODKA=1`, which enables every performance feature ported from the other fork. Each feature also reads its own variable, so one can be disabled on its own: `LARP_DEFER_LISTS=0`, `LARP_PLACE_MOVE=0`, `LARP_COLD_SKIP=0`, and so on. To print every feature, its default and the value currently set:
-
-```powershell
+The launcher sets `LARP_VODKA=1`, which enables every performance feature ported from the other fork. Each feature also reads its own variable, so one can be disabled on its own: `LARP_DEFER_LISTS=0`, `LARP_PLACE_MOVE=0`, `LARP_COLD_SKIP=0`, and so on. To print every feature, its default and the value currently set:```powershell
 .\bin\larp.exe harvest
 ```
 

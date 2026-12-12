@@ -825,8 +825,8 @@ impl HostPipeline {
         let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
         let mut samplers = Vec::new();
         let mut bound = Vec::new();
-        // Where the driver keeps the static samplers (`super::samplers`).
-        let mut places = Vec::new();
+        // Each stage's static samplers, for their places (`super::samplers`).
+        let mut sampled: Vec<&[larp_shader::emit::StaticSampler]> = Vec::new();
         // On AMD, place every stage's user-data root constants ahead of all
         // root views so hot per-draw constants stay in the first user-data
         // SGPRs instead of spilling behind another stage's descriptors.
@@ -969,7 +969,7 @@ impl HostPipeline {
                     });
                 }
             }
-            places.extend(super::samplers::places(device, &t.static_samplers));
+            sampled.push(&t.static_samplers);
             for (n, s) in t.static_samplers.iter().enumerate() {
                 // Counted as declared, so a window can say what the title asked its
                 // samplers to filter at, and under which ceiling (`LARP_MAX_ANISO`).
@@ -1001,15 +1001,16 @@ impl HostPipeline {
         } else {
             denied_stages(&visible)
         };
-        let (root, mut root_blob) = match root_signature(device, &params, &samplers, is_compute, deny) {
+        // Where the driver keeps the static samplers: a part of the blobs'
+        // names beside the root signature.
+        let places = super::samplers::places(device, &sampled);
+        let (root, root_blob) = match root_signature(device, &params, &samplers, is_compute, deny) {
             Ok(root) => root,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host root signature: refused");
                 return Err(BuildOutcome::Refused);
             }
         };
-        // Only names the cached blobs from here on.
-        root_blob.extend(places);
         let code = |i: usize| {
             bound.get(i).map_or(
                 D3D12_SHADER_BYTECODE::default(),
@@ -1032,7 +1033,7 @@ impl HostPipeline {
                 CS: code(0),
                 ..Default::default()
             };
-            let name = super::blobs::name("compute", &root_blob, &[dxil(0)], "");
+            let name = super::blobs::name("compute", &root_blob, &places, &[dxil(0)], "");
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
@@ -1134,7 +1135,13 @@ impl HostPipeline {
         }
         if is_mesh {
             // "triangles": the stream names its topology (`mesh_pipeline`).
-            let name = super::blobs::name("mesh triangles", &root_blob, &[dxil(0), dxil(1)], &state);
+            let name = super::blobs::name(
+                "mesh triangles",
+                &root_blob,
+                &places,
+                &[dxil(0), dxil(1)],
+                &state,
+            );
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
@@ -1239,8 +1246,16 @@ impl HostPipeline {
         // A pipeline with the geometry stage has a name of its own on
         // disk; the others keep theirs.
         let name = |gs: Option<&Vec<u8>>| match gs {
-            Some(gs) => super::blobs::name("graphics rectangles", &root_blob, &[dxil(0), dxil(1), &gs[..]], &state),
-            None => super::blobs::name("graphics", &root_blob, &[dxil(0), dxil(1)], &state),
+            Some(gs) => super::blobs::name(
+                "graphics rectangles",
+                &root_blob,
+                &places,
+                &[dxil(0), dxil(1), &gs[..]],
+                &state,
+            ),
+            None => {
+                super::blobs::name("graphics", &root_blob, &places, &[dxil(0), dxil(1)], &state)
+            }
         };
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
             if depth_bounds {
@@ -1858,6 +1873,7 @@ mod cache_tests {
         };
         let root = [9u8, 8, 7];
         let gs = [5u8; 33];
+        let none = super::super::samplers::Places::none();
         for (kind, code, state) in [
             ("compute", vec![Some(&vs[..])], ""),
             ("graphics", vec![Some(&vs[..]), Some(&ps[..])], "state"),
@@ -1868,8 +1884,8 @@ mod cache_tests {
             let copies: Vec<Vec<u8>> = code.iter().map(|&c| copied(c)).collect();
             let copies: Vec<&[u8]> = copies.iter().map(|c| &c[..]).collect();
             assert_eq!(
-                super::super::blobs::name(kind, &root, &borrowed, state),
-                super::super::blobs::name(kind, &root, &copies, state),
+                super::super::blobs::name(kind, &root, &none, &borrowed, state),
+                super::super::blobs::name(kind, &root, &none, &copies, state),
                 "{kind}"
             );
             let mut with_gs = borrowed.clone();
@@ -1877,8 +1893,8 @@ mod cache_tests {
             let mut copies_gs = copies.clone();
             copies_gs.push(&gs);
             assert_eq!(
-                super::super::blobs::name(kind, &root, &with_gs, state),
-                super::super::blobs::name(kind, &root, &copies_gs, state),
+                super::super::blobs::name(kind, &root, &none, &with_gs, state),
+                super::super::blobs::name(kind, &root, &none, &copies_gs, state),
             );
         }
         assert!(code_slice(None).is_empty());
